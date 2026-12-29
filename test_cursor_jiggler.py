@@ -180,7 +180,7 @@ class TestWin32Structures(unittest.TestCase):
                     px_per_cm=50.0,
                 )
 
-    def test_scroll_cursor_sends_wheel_and_returns(self) -> None:
+    def test_scroll_cursor_single_direction_and_page_range(self) -> None:
         wheel_events: list[tuple[int, int]] = []
 
         class WheelUser32:
@@ -193,13 +193,21 @@ class TestWin32Structures(unittest.TestCase):
         with mock.patch.object(
             cj, "_load_win32_apis", return_value=(WheelUser32(), None, None)
         ):
-            cj.scroll_cursor(notches=1, hold_delay=0)
+            notches_up = cj.scroll_cursor(direction=1, step_delay=0)
+            self.assertGreaterEqual(notches_up, cj.DEFAULT_SCROLL_MIN_NOTCHES)
+            self.assertLessEqual(notches_up, cj.DEFAULT_SCROLL_MAX_NOTCHES)
+            self.assertEqual(len(wheel_events), notches_up)
+            self.assertTrue(
+                all(f == cj.MOUSEEVENTF_WHEEL and d == cj.WHEEL_DELTA for f, d in wheel_events)
+            )
 
-        self.assertEqual(len(wheel_events), 2)
-        self.assertEqual(wheel_events[0][0], cj.MOUSEEVENTF_WHEEL)
-        self.assertEqual(wheel_events[1][0], cj.MOUSEEVENTF_WHEEL)
-        self.assertEqual(abs(wheel_events[0][1]), cj.WHEEL_DELTA)
-        self.assertEqual(wheel_events[0][1] + wheel_events[1][1], 0)
+            wheel_events.clear()
+            notches_down = cj.scroll_cursor(notches=notches_up, direction=-1, step_delay=0)
+            self.assertEqual(notches_down, notches_up)
+            self.assertEqual(len(wheel_events), notches_up)
+            self.assertTrue(
+                all(f == cj.MOUSEEVENTF_WHEEL and d == -cj.WHEEL_DELTA for f, d in wheel_events)
+            )
 
 
 class TestJigglerScheduler(unittest.TestCase):
@@ -215,7 +223,7 @@ class TestJigglerScheduler(unittest.TestCase):
             min_cm=3.0,
             max_cm=10.0,
             jiggle_fn=fake_jiggle,
-            scroll_fn=lambda: None,
+            scroll_fn=lambda notches=4, direction=1: notches,
             idle_fn=lambda: 0.0,
         )
         try:
@@ -288,6 +296,30 @@ class TestJigglerScheduler(unittest.TestCase):
         st = scheduler.status()
         self.assertEqual(st.jiggle_count, 0)
         self.assertEqual(st.last_error, "boom")
+
+    def test_scheduler_alternates_scroll_up_then_down_same_amount(self) -> None:
+        scroll_log: list[tuple[int, int]] = []
+
+        def fake_scroll(notches: int, direction: int) -> int:
+            scroll_log.append((notches, direction))
+            return notches
+
+        scheduler = cj.JigglerScheduler(
+            interval_seconds=10.0,
+            jiggle_fn=lambda min_cm, max_cm, move_duration=0.8: min_cm,
+            scroll_fn=fake_scroll,
+            idle_fn=lambda: 0.0,
+        )
+        self.assertTrue(scheduler.trigger_now())
+        self.assertTrue(scheduler.trigger_now())
+        self.assertTrue(scheduler.trigger_now())
+
+        self.assertEqual(len(scroll_log), 3)
+        # 1st scroll: UP (1), 2nd scroll: DOWN (-1) by exact same notches, 3rd: UP (1)
+        self.assertEqual(scroll_log[0][1], 1)
+        self.assertEqual(scroll_log[1][1], -1)
+        self.assertEqual(scroll_log[1][0], scroll_log[0][0])
+        self.assertEqual(scroll_log[2][1], 1)
 
 
 class TestAppSwitcher(unittest.TestCase):
@@ -392,7 +424,7 @@ class TestCLICommands(unittest.TestCase):
             min_cm=3.0,
             max_cm=10.0,
             jiggle_fn=fake_jiggle,
-            scroll_fn=lambda: None,
+            scroll_fn=lambda notches=4, direction=1: notches,
             idle_fn=lambda: 0.0,
         )
         switcher = cj.AppSwitcherScheduler(

@@ -60,7 +60,9 @@ DEFAULT_STEPS = 24
 DEFAULT_MOVE_DURATION = 0.8
 DEFAULT_HOLD_DELAY = 0.08
 DEFAULT_SCROLL_ENABLED = True
-DEFAULT_SCROLL_NOTCHES = 1
+DEFAULT_SCROLL_MIN_NOTCHES = 4
+DEFAULT_SCROLL_MAX_NOTCHES = 8
+DEFAULT_SCROLL_STEP_DELAY = 0.05
 IGNORED_WINDOW_TITLES = frozenset({"Program Manager", "Cursor Jiggler"})
 IGNORED_TITLE_SUBSTRINGS = ("teamlogger",)
 
@@ -418,18 +420,29 @@ def jiggle_cursor(
 
 
 def scroll_cursor(
-    notches: int = DEFAULT_SCROLL_NOTCHES, hold_delay: float = 0.08
-) -> None:
-    """Scroll the mouse wheel by `notches` in a random direction and back."""
+    notches: int | None = None,
+    direction: int = 1,
+    step_delay: float = DEFAULT_SCROLL_STEP_DELAY,
+) -> int:
+    """Scroll the mouse wheel in a single direction (`1`=up, `-1`=down).
+
+    Defaults to a random half-to-one page scroll (4 to 8 wheel notches)
+    sent smoothly one notch at a time. Returns the number of notches scrolled.
+    """
+    if notches is None:
+        notches = random.randint(DEFAULT_SCROLL_MIN_NOTCHES, DEFAULT_SCROLL_MAX_NOTCHES)
     if notches < 1:
         raise ValueError("notches must be >= 1")
+    if direction not in (-1, 1):
+        raise ValueError("direction must be 1 (up) or -1 (down)")
+
     user32, _, _ = _load_win32_apis()
-    direction = random.choice((-1, 1))
-    delta = direction * notches * WHEEL_DELTA
-    _send_mouse_input(user32, 0, 0, MOUSEEVENTF_WHEEL, mouse_data=delta)
-    if hold_delay > 0:
-        time.sleep(hold_delay)
-    _send_mouse_input(user32, 0, 0, MOUSEEVENTF_WHEEL, mouse_data=-delta)
+    delta = direction * WHEEL_DELTA
+    for idx in range(notches):
+        _send_mouse_input(user32, 0, 0, MOUSEEVENTF_WHEEL, mouse_data=delta)
+        if step_delay > 0 and idx < notches - 1:
+            time.sleep(step_delay * random.uniform(0.75, 1.25))
+    return notches
 
 
 @dataclass(frozen=True)
@@ -833,6 +846,8 @@ class JigglerScheduler(_PeriodicTaskRunner):
         self._max_cm = float(max_cm)
         self._move_duration = float(move_duration)
         self._scroll_enabled = bool(scroll_enabled)
+        self._scroll_direction = 1
+        self._pending_down_notches: int | None = None
         self._jiggle_fn = jiggle_fn
         self._scroll_fn = scroll_fn
 
@@ -842,11 +857,33 @@ class JigglerScheduler(_PeriodicTaskRunner):
             max_cm = self._max_cm
             move_duration = self._move_duration
             scroll_enabled = self._scroll_enabled
+            direction = self._scroll_direction
+            pending_notches = self._pending_down_notches
         moved_cm = self._jiggle_fn(
             min_cm=min_cm, max_cm=max_cm, move_duration=move_duration
         )
         if scroll_enabled and self._scroll_fn is not None:
-            self._scroll_fn()
+            if direction == 1:
+                notches = random.randint(
+                    DEFAULT_SCROLL_MIN_NOTCHES, DEFAULT_SCROLL_MAX_NOTCHES
+                )
+            else:
+                notches = (
+                    pending_notches
+                    if pending_notches is not None
+                    else random.randint(
+                        DEFAULT_SCROLL_MIN_NOTCHES, DEFAULT_SCROLL_MAX_NOTCHES
+                    )
+                )
+            scrolled = self._scroll_fn(notches=notches, direction=direction)
+            actual_notches = scrolled if isinstance(scrolled, int) and scrolled >= 1 else notches
+            with self._lock:
+                if direction == 1:
+                    self._pending_down_notches = actual_notches
+                    self._scroll_direction = -1
+                else:
+                    self._pending_down_notches = None
+                    self._scroll_direction = 1
         return moved_cm
 
     def configure(
@@ -1110,7 +1147,7 @@ class CursorJigglerApp:
 
         ttk.Checkbutton(
             container,
-            text="Also scroll mouse wheel (1 notch & back)",
+            text="Also scroll half/one page (alternates up & down)",
             variable=self.scroll_enabled_var,
             command=self._apply_settings,
         ).grid(row=7, column=0, columnspan=3, sticky="w", pady=(2, 10))
