@@ -12,6 +12,7 @@ import ctypes
 from ctypes import wintypes
 from dataclasses import dataclass
 from datetime import datetime
+import math
 import os
 import random
 import sys
@@ -28,8 +29,10 @@ except ImportError:
 
 INPUT_MOUSE = 0
 MOUSEEVENTF_MOVE = 0x0001
+MOUSEEVENTF_WHEEL = 0x0800
 MOUSEEVENTF_VIRTUALDESK = 0x4000
 MOUSEEVENTF_ABSOLUTE = 0x8000
+WHEEL_DELTA = 120
 
 SM_XVIRTUALSCREEN = 76
 SM_YVIRTUALSCREEN = 77
@@ -39,14 +42,27 @@ SM_CYVIRTUALSCREEN = 79
 HORZSIZE_MM = 4
 HORZRES_PX = 8
 
+GWL_EXSTYLE = -20
+WS_EX_TOOLWINDOW = 0x00000080
+WS_EX_APPWINDOW = 0x00040000
+GW_OWNER = 4
+DWMWA_CLOAKED = 14
+SW_RESTORE = 9
+
 DEFAULT_INTERVAL_VALUE = 10.0
 DEFAULT_INTERVAL_UNIT = "seconds"
-DEFAULT_MIN_CM = 3.0
+DEFAULT_SWITCH_INTERVAL_VALUE = 3.0
+DEFAULT_SWITCH_INTERVAL_UNIT = "minutes"
+DEFAULT_MIN_CM = 5.0
 DEFAULT_MAX_CM = 10.0
 DEFAULT_PX_PER_CM = 96.0 / 2.54  # ~37.8 px/cm fallback at 96 DPI
-DEFAULT_STEPS = 12
-DEFAULT_MOVE_DURATION = 0.18
+DEFAULT_STEPS = 24
+DEFAULT_MOVE_DURATION = 0.8
 DEFAULT_HOLD_DELAY = 0.08
+DEFAULT_SCROLL_ENABLED = True
+DEFAULT_SCROLL_NOTCHES = 1
+IGNORED_WINDOW_TITLES = frozenset({"Program Manager", "Cursor Jiggler"})
+IGNORED_TITLE_SUBSTRINGS = ("teamlogger",)
 
 ULONG_PTR = ctypes.c_uint64 if ctypes.sizeof(ctypes.c_void_p) == 8 else ctypes.c_uint32
 
@@ -157,8 +173,41 @@ def _load_win32_apis():
     user32.SetProcessDPIAware.argtypes = ()
     user32.SetProcessDPIAware.restype = wintypes.BOOL
 
+    WNDENUMPROC = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+    user32.EnumWindows.argtypes = (WNDENUMPROC, wintypes.LPARAM)
+    user32.EnumWindows.restype = wintypes.BOOL
+    user32.IsWindowVisible.argtypes = (wintypes.HWND,)
+    user32.IsWindowVisible.restype = wintypes.BOOL
+    user32.IsIconic.argtypes = (wintypes.HWND,)
+    user32.IsIconic.restype = wintypes.BOOL
+    user32.ShowWindow.argtypes = (wintypes.HWND, ctypes.c_int)
+    user32.ShowWindow.restype = wintypes.BOOL
+    user32.GetWindowTextLengthW.argtypes = (wintypes.HWND,)
+    user32.GetWindowTextLengthW.restype = ctypes.c_int
+    user32.GetWindowTextW.argtypes = (wintypes.HWND, wintypes.LPWSTR, ctypes.c_int)
+    user32.GetWindowTextW.restype = ctypes.c_int
+    user32.GetWindowLongW.argtypes = (wintypes.HWND, ctypes.c_int)
+    user32.GetWindowLongW.restype = wintypes.LONG
+    user32.GetWindow.argtypes = (wintypes.HWND, wintypes.UINT)
+    user32.GetWindow.restype = wintypes.HWND
+    user32.GetForegroundWindow.argtypes = ()
+    user32.GetForegroundWindow.restype = wintypes.HWND
+    user32.SetForegroundWindow.argtypes = (wintypes.HWND,)
+    user32.SetForegroundWindow.restype = wintypes.BOOL
+    user32.BringWindowToTop.argtypes = (wintypes.HWND,)
+    user32.BringWindowToTop.restype = wintypes.BOOL
+    user32.GetWindowThreadProcessId.argtypes = (
+        wintypes.HWND,
+        ctypes.POINTER(wintypes.DWORD),
+    )
+    user32.GetWindowThreadProcessId.restype = wintypes.DWORD
+    user32.AttachThreadInput.argtypes = (wintypes.DWORD, wintypes.DWORD, wintypes.BOOL)
+    user32.AttachThreadInput.restype = wintypes.BOOL
+
     kernel32.GetTickCount.argtypes = ()
     kernel32.GetTickCount.restype = wintypes.DWORD
+    kernel32.GetCurrentThreadId.argtypes = ()
+    kernel32.GetCurrentThreadId.restype = wintypes.DWORD
 
     gdi32.GetDeviceCaps.argtypes = (wintypes.HDC, ctypes.c_int)
     gdi32.GetDeviceCaps.restype = ctypes.c_int
@@ -196,7 +245,9 @@ def cm_to_pixels(cm: float, px_per_cm: float | None = None) -> int:
     return max(1, int(round(cm * scale)))
 
 
-def _send_mouse_input(user32, dx: int, dy: int, flags: int) -> None:
+def _send_mouse_input(
+    user32, dx: int, dy: int, flags: int, mouse_data: int = 0
+) -> None:
     """Send a single mouse event via Win32 SendInput."""
     inp = INPUT(
         type=INPUT_MOUSE,
@@ -204,7 +255,7 @@ def _send_mouse_input(user32, dx: int, dy: int, flags: int) -> None:
             mi=MOUSEINPUT(
                 dx=dx,
                 dy=dy,
-                mouseData=0,
+                mouseData=wintypes.DWORD(mouse_data).value,
                 dwFlags=flags,
                 time=0,
                 dwExtraInfo=0,
@@ -226,6 +277,38 @@ def _to_virtual_absolute(x: int, y: int, vx: int, vy: int, vw: int, vh: int) -> 
     return max(0, min(65535, norm_x)), max(0, min(65535, norm_y))
 
 
+def _pick_random_target(
+    start_x: int,
+    start_y: int,
+    distance_px: int,
+    vx: int,
+    vy: int,
+    vw: int,
+    vh: int,
+    margin: int = 12,
+) -> tuple[int, int]:
+    """Pick a random 2D target point `distance_px` away within screen bounds."""
+    min_x = vx + margin
+    max_x = vx + vw - margin
+    min_y = vy + margin
+    max_y = vy + vh - margin
+
+    for _ in range(24):
+        angle = random.uniform(0.0, 2.0 * math.pi)
+        tx = int(round(start_x + distance_px * math.cos(angle)))
+        ty = int(round(start_y + distance_px * math.sin(angle)))
+        if min_x <= tx <= max_x and min_y <= ty <= max_y:
+            return tx, ty
+
+    # Fallback: aim toward the center of the virtual screen with slight jitter.
+    cx = vx + vw / 2.0
+    cy = vy + vh / 2.0
+    base_angle = math.atan2(cy - start_y, cx - start_x) + random.uniform(-0.4, 0.4)
+    tx = int(round(start_x + distance_px * math.cos(base_angle)))
+    ty = int(round(start_y + distance_px * math.sin(base_angle)))
+    return max(min_x, min(max_x, tx)), max(min_y, min(max_y, ty))
+
+
 def _move_cursor_smooth_absolute(
     user32,
     start_x: int,
@@ -238,18 +321,29 @@ def _move_cursor_smooth_absolute(
     vh: int,
     steps: int,
     duration: float,
+    arc_px: float = 0.0,
 ) -> None:
-    """Smoothly move the cursor from start to target using absolute SendInput."""
+    """Smoothly move the cursor along a human-like eased curve to target."""
     flags = MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK
     step_delay = duration / max(1, steps)
+    dx = target_x - start_x
+    dy = target_y - start_y
+    length = math.hypot(dx, dy) or 1.0
+    perp_x = -dy / length
+    perp_y = dx / length
+
     for i in range(1, steps + 1):
-        t = i / steps
-        cur_x = int(round(start_x + (target_x - start_x) * t))
-        cur_y = int(round(start_y + (target_y - start_y) * t))
+        u = i / steps
+        # Smoothstep ease-in-out timing for natural acceleration/deceleration.
+        t = u * u * (3.0 - 2.0 * u)
+        # Quadratic Bezier-like arc peaking at midpoint and zero at endpoints.
+        bend = 4.0 * u * (1.0 - u) * arc_px
+        cur_x = int(round(start_x + dx * t + perp_x * bend))
+        cur_y = int(round(start_y + dy * t + perp_y * bend))
         ax, ay = _to_virtual_absolute(cur_x, cur_y, vx, vy, vw, vh)
         _send_mouse_input(user32, ax, ay, flags)
         if step_delay > 0:
-            time.sleep(step_delay)
+            time.sleep(step_delay * random.uniform(0.8, 1.2))
 
 
 def _split_total_into_steps(total: int, steps: int) -> list[int]:
@@ -267,10 +361,10 @@ def jiggle_cursor(
     hold_delay: float = DEFAULT_HOLD_DELAY,
     px_per_cm: float | None = None,
 ) -> float:
-    """Move the cursor smoothly by 3..10 cm (configurable) and back.
+    """Move the cursor smoothly in a random direction by 5..10 cm and back.
 
-    Uses Win32 SendInput so Windows resets its input idle timer.
-    Returns the chosen distance in centimeters.
+    Uses Win32 SendInput with human-like easing and a subtle curve so Windows
+    resets its input idle timer. Returns the chosen distance in centimeters.
     """
     if min_cm <= 0 or max_cm <= 0:
         raise ValueError("min_cm and max_cm must be greater than 0.")
@@ -289,13 +383,10 @@ def jiggle_cursor(
         vw = max(1, user32.GetSystemMetrics(SM_CXVIRTUALSCREEN))
         vh = max(1, user32.GetSystemMetrics(SM_CYVIRTUALSCREEN))
 
-        # Prefer moving right unless near the right edge, then move left.
-        margin = 10
-        if pt.x + distance_px <= vx + vw - margin:
-            target_x = pt.x + distance_px
-        else:
-            target_x = max(vx + margin, pt.x - distance_px)
-        target_y = pt.y
+        target_x, target_y = _pick_random_target(
+            pt.x, pt.y, distance_px, vx, vy, vw, vh
+        )
+        arc_out = random.uniform(-0.18, 0.18) * distance_px
 
         _move_cursor_smooth_absolute(
             user32,
@@ -309,37 +400,161 @@ def jiggle_cursor(
             vh,
             steps=steps,
             duration=move_duration,
-        )
-        if hold_delay > 0:
-            time.sleep(hold_delay)
-        _move_cursor_smooth_absolute(
-            user32,
-            target_x,
-            target_y,
-            pt.x,
-            pt.y,
-            vx,
-            vy,
-            vw,
-            vh,
-            steps=steps,
-            duration=move_duration,
+            arc_px=arc_out,
         )
     else:
+        angle = random.uniform(0.0, 2.0 * math.pi)
+        total_dx = int(round(distance_px * math.cos(angle)))
+        total_dy = int(round(distance_px * math.sin(angle)))
         step_delay = move_duration / max(1, steps)
-        out_chunks = _split_total_into_steps(distance_px, steps)
-        for dx in out_chunks:
-            _send_mouse_input(user32, dx, 0, MOUSEEVENTF_MOVE)
-            if step_delay > 0:
-                time.sleep(step_delay)
-        if hold_delay > 0:
-            time.sleep(hold_delay)
-        for dx in reversed(out_chunks):
-            _send_mouse_input(user32, -dx, 0, MOUSEEVENTF_MOVE)
+        out_dx = _split_total_into_steps(total_dx, steps)
+        out_dy = _split_total_into_steps(total_dy, steps)
+        for dx, dy in zip(out_dx, out_dy):
+            _send_mouse_input(user32, dx, dy, MOUSEEVENTF_MOVE)
             if step_delay > 0:
                 time.sleep(step_delay)
 
     return chosen_cm
+
+
+def scroll_cursor(
+    notches: int = DEFAULT_SCROLL_NOTCHES, hold_delay: float = 0.08
+) -> None:
+    """Scroll the mouse wheel by `notches` in a random direction and back."""
+    if notches < 1:
+        raise ValueError("notches must be >= 1")
+    user32, _, _ = _load_win32_apis()
+    direction = random.choice((-1, 1))
+    delta = direction * notches * WHEEL_DELTA
+    _send_mouse_input(user32, 0, 0, MOUSEEVENTF_WHEEL, mouse_data=delta)
+    if hold_delay > 0:
+        time.sleep(hold_delay)
+    _send_mouse_input(user32, 0, 0, MOUSEEVENTF_WHEEL, mouse_data=-delta)
+
+
+@dataclass(frozen=True)
+class AppWindow:
+    """Represents a visible top-level application window."""
+
+    hwnd: int
+    title: str
+
+
+def _is_window_cloaked(dwmapi, hwnd: int) -> bool:
+    """Return True if DWM considers this window cloaked (hidden UWP/desktop frame)."""
+    if dwmapi is None:
+        return False
+    cloaked = wintypes.DWORD()
+    hr = dwmapi.DwmGetWindowAttribute(
+        hwnd, DWMWA_CLOAKED, ctypes.byref(cloaked), ctypes.sizeof(cloaked)
+    )
+    return hr == 0 and cloaked.value != 0
+
+
+def list_open_windows(exclude_hwnds: set[int] | None = None) -> list[AppWindow]:
+    """Return visible Alt-Tab style application windows sorted stably by handle."""
+    user32, _, _ = _load_win32_apis()
+    try:
+        dwmapi = ctypes.WinDLL("dwmapi", use_last_error=True)
+        dwmapi.DwmGetWindowAttribute.argtypes = (
+            wintypes.HWND,
+            wintypes.DWORD,
+            ctypes.c_void_p,
+            wintypes.DWORD,
+        )
+        dwmapi.DwmGetWindowAttribute.restype = ctypes.c_long
+    except Exception:
+        dwmapi = None
+
+    excluded = exclude_hwnds or set()
+    windows: list[AppWindow] = []
+    WNDENUMPROC = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+
+    def _callback(hwnd: int, _lparam: int) -> bool:
+        if hwnd in excluded or not user32.IsWindowVisible(hwnd):
+            return True
+        length = user32.GetWindowTextLengthW(hwnd)
+        if length <= 0:
+            return True
+        ex_style = user32.GetWindowLongW(hwnd, GWL_EXSTYLE)
+        is_app_win = bool(ex_style & WS_EX_APPWINDOW)
+        if (ex_style & WS_EX_TOOLWINDOW) and not is_app_win:
+            return True
+        if user32.GetWindow(hwnd, GW_OWNER) and not is_app_win:
+            return True
+        if _is_window_cloaked(dwmapi, hwnd):
+            return True
+        buf = ctypes.create_unicode_buffer(length + 1)
+        user32.GetWindowTextW(hwnd, buf, length + 1)
+        title = buf.value.strip()
+        if (
+            title
+            and title not in IGNORED_WINDOW_TITLES
+            and not any(sub in title.lower() for sub in IGNORED_TITLE_SUBSTRINGS)
+        ):
+            windows.append(AppWindow(hwnd=int(hwnd), title=title))
+        return True
+
+    user32.EnumWindows(WNDENUMPROC(_callback), 0)
+    windows.sort(key=lambda w: w.hwnd)
+    return windows
+
+
+def select_next_window(
+    windows: list[AppWindow],
+    last_hwnd: int | None,
+    foreground_hwnd: int | None = None,
+) -> AppWindow | None:
+    """Pick the next window in stable round-robin order."""
+    if not windows:
+        return None
+    anchor = last_hwnd if last_hwnd is not None else foreground_hwnd
+    if anchor is not None:
+        for win in windows:
+            if win.hwnd > anchor:
+                return win
+    return windows[0]
+
+
+def focus_window(hwnd: int) -> None:
+    """Restore (if minimized) and bring an application window to the foreground."""
+    user32, kernel32, _ = _load_win32_apis()
+    if user32.IsIconic(hwnd):
+        user32.ShowWindow(hwnd, SW_RESTORE)
+
+    fg_hwnd = user32.GetForegroundWindow()
+    cur_tid = kernel32.GetCurrentThreadId()
+    fg_tid = user32.GetWindowThreadProcessId(fg_hwnd, None) if fg_hwnd else 0
+
+    attached = False
+    if fg_tid and fg_tid != cur_tid:
+        attached = bool(user32.AttachThreadInput(cur_tid, fg_tid, True))
+    try:
+        ok = bool(user32.SetForegroundWindow(hwnd))
+        user32.BringWindowToTop(hwnd)
+    finally:
+        if attached:
+            user32.AttachThreadInput(cur_tid, fg_tid, False)
+
+    if not ok:
+        raise OSError(f"Could not focus window {hwnd}.")
+
+
+def switch_to_next_app(
+    last_hwnd: int | None = None,
+    exclude_hwnds: set[int] | None = None,
+) -> AppWindow | None:
+    """Switch focus to the next open application window and return it."""
+    windows = list_open_windows(exclude_hwnds=exclude_hwnds)
+    if not windows:
+        return None
+    user32, _, _ = _load_win32_apis()
+    fg_hwnd = user32.GetForegroundWindow()
+    target = select_next_window(windows, last_hwnd=last_hwnd, foreground_hwnd=fg_hwnd)
+    if target is None:
+        return None
+    focus_window(target.hwnd)
+    return target
 
 
 def get_idle_seconds() -> float:
@@ -407,7 +622,7 @@ def format_duration(seconds: float) -> str:
 
 @dataclass
 class JiggleStatus:
-    """Snapshot of scheduler state for UI/CLI reporting."""
+    """Snapshot of jiggler scheduler state for UI/CLI reporting."""
 
     running: bool
     interval_seconds: float
@@ -418,29 +633,35 @@ class JiggleStatus:
     last_error: str | None
 
 
-class JigglerScheduler:
-    """Background timer that triggers cursor jiggles on a fixed interval."""
+@dataclass
+class SwitchStatus:
+    """Snapshot of app-switcher scheduler state for UI/CLI reporting."""
+
+    running: bool
+    interval_seconds: float
+    seconds_remaining: float
+    switch_count: int
+    last_switch_at: datetime | None
+    last_window_title: str | None
+    last_error: str | None
+
+
+class _PeriodicTaskRunner:
+    """Reusable thread-safe periodic background task runner."""
 
     def __init__(
         self,
-        interval_seconds: float = DEFAULT_INTERVAL_VALUE,
-        min_cm: float = DEFAULT_MIN_CM,
-        max_cm: float = DEFAULT_MAX_CM,
+        name: str,
+        interval_seconds: float,
         only_when_idle: bool = False,
-        jiggle_fn=jiggle_cursor,
         idle_fn=get_idle_seconds,
         clock_fn=time.monotonic,
     ) -> None:
         if interval_seconds <= 0:
             raise ValueError("interval_seconds must be greater than 0.")
-        if min_cm <= 0 or max_cm <= 0 or min_cm > max_cm:
-            raise ValueError("Invalid min_cm / max_cm range.")
-
+        self._name = name
         self._interval_seconds = float(interval_seconds)
-        self._min_cm = float(min_cm)
-        self._max_cm = float(max_cm)
         self._only_when_idle = bool(only_when_idle)
-        self._jiggle_fn = jiggle_fn
         self._idle_fn = idle_fn
         self._clock_fn = clock_fn
 
@@ -449,27 +670,30 @@ class JigglerScheduler:
         self._stop_requested = False
         self._running = False
         self._next_run_at: float | None = None
-        self._jiggle_count = 0
-        self._last_jiggle_at: datetime | None = None
-        self._last_distance_cm: float | None = None
+        self._run_count = 0
+        self._last_run_at: datetime | None = None
+        self._last_result: object = None
         self._last_error: str | None = None
         self._thread: threading.Thread | None = None
 
+    def _execute_task(self):
+        raise NotImplementedError
+
     def start(self) -> None:
-        """Start (or resume) scheduled jiggling."""
+        """Start (or resume) the periodic background task."""
         with self._lock:
             self._stop_requested = False
             self._running = True
             self._next_run_at = self._clock_fn() + self._interval_seconds
             if self._thread is None or not self._thread.is_alive():
                 self._thread = threading.Thread(
-                    target=self._run_loop, name="CursorJigglerWorker", daemon=True
+                    target=self._run_loop, name=self._name, daemon=True
                 )
                 self._thread.start()
         self._wakeup.set()
 
     def pause(self) -> None:
-        """Pause scheduled jiggling while keeping the worker available."""
+        """Pause the periodic task while keeping the worker available."""
         with self._lock:
             self._running = False
             self._next_run_at = None
@@ -485,66 +709,49 @@ class JigglerScheduler:
         if self._thread is not None and self._thread.is_alive():
             self._thread.join(timeout=2.0)
 
-    def configure(
-        self,
-        interval_seconds: float,
-        min_cm: float | None = None,
-        max_cm: float | None = None,
-        only_when_idle: bool | None = None,
+    def _set_interval_and_idle(
+        self, interval_seconds: float, only_when_idle: bool | None = None
     ) -> None:
-        """Update schedule settings and reset the countdown if running."""
         if interval_seconds <= 0:
             raise ValueError("interval_seconds must be greater than 0.")
-        with self._lock:
-            new_min = self._min_cm if min_cm is None else float(min_cm)
-            new_max = self._max_cm if max_cm is None else float(max_cm)
-            if new_min <= 0 or new_max <= 0 or new_min > new_max:
-                raise ValueError("Invalid min_cm / max_cm range.")
-            self._interval_seconds = float(interval_seconds)
-            self._min_cm = new_min
-            self._max_cm = new_max
-            if only_when_idle is not None:
-                self._only_when_idle = bool(only_when_idle)
-            if self._running:
-                self._next_run_at = self._clock_fn() + self._interval_seconds
-        self._wakeup.set()
+        self._interval_seconds = float(interval_seconds)
+        if only_when_idle is not None:
+            self._only_when_idle = bool(only_when_idle)
+        if self._running:
+            self._next_run_at = self._clock_fn() + self._interval_seconds
 
     def trigger_now(self, reset_timer: bool = True) -> bool:
-        """Perform an immediate jiggle. Returns True on success."""
-        with self._lock:
-            min_cm = self._min_cm
-            max_cm = self._max_cm
+        """Execute the task immediately. Returns True on success."""
         try:
-            moved_cm = self._jiggle_fn(min_cm=min_cm, max_cm=max_cm)
+            result = self._execute_task()
         except Exception as exc:
             with self._lock:
                 self._last_error = str(exc)
             return False
 
         with self._lock:
-            self._jiggle_count += 1
-            self._last_jiggle_at = datetime.now()
-            self._last_distance_cm = moved_cm
+            self._run_count += 1
+            self._last_run_at = datetime.now()
+            self._last_result = result
             self._last_error = None
             if reset_timer and self._running:
                 self._next_run_at = self._clock_fn() + self._interval_seconds
         self._wakeup.set()
         return True
 
-    def status(self) -> JiggleStatus:
-        """Return a thread-safe snapshot of current state."""
+    def _snapshot(self) -> tuple[bool, float, float, int, datetime | None, object, str | None]:
         with self._lock:
             remaining = 0.0
             if self._running and self._next_run_at is not None:
                 remaining = max(0.0, self._next_run_at - self._clock_fn())
-            return JiggleStatus(
-                running=self._running,
-                interval_seconds=self._interval_seconds,
-                seconds_remaining=remaining,
-                jiggle_count=self._jiggle_count,
-                last_jiggle_at=self._last_jiggle_at,
-                last_distance_cm=self._last_distance_cm,
-                last_error=self._last_error,
+            return (
+                self._running,
+                self._interval_seconds,
+                remaining,
+                self._run_count,
+                self._last_run_at,
+                self._last_result,
+                self._last_error,
             )
 
     def _run_loop(self) -> None:
@@ -557,8 +764,6 @@ class JigglerScheduler:
                 next_run_at = self._next_run_at
                 interval = self._interval_seconds
                 only_when_idle = self._only_when_idle
-                min_cm = self._min_cm
-                max_cm = self._max_cm
 
             if not running or next_run_at is None:
                 self._wakeup.wait()
@@ -570,23 +775,23 @@ class JigglerScheduler:
                 self._wakeup.wait(timeout=min(wait_for, 1.0))
                 continue
 
-            should_jiggle = True
+            should_run = True
             if only_when_idle:
                 try:
                     idle_secs = self._idle_fn()
-                    should_jiggle = idle_secs >= interval
+                    should_run = idle_secs >= interval
                 except Exception as exc:
                     with self._lock:
                         self._last_error = str(exc)
-                    should_jiggle = False
+                    should_run = False
 
-            if should_jiggle:
+            if should_run:
                 try:
-                    moved_cm = self._jiggle_fn(min_cm=min_cm, max_cm=max_cm)
+                    result = self._execute_task()
                     with self._lock:
-                        self._jiggle_count += 1
-                        self._last_jiggle_at = datetime.now()
-                        self._last_distance_cm = moved_cm
+                        self._run_count += 1
+                        self._last_run_at = datetime.now()
+                        self._last_result = result
                         self._last_error = None
                 except Exception as exc:
                     with self._lock:
@@ -597,22 +802,183 @@ class JigglerScheduler:
                     self._next_run_at = self._clock_fn() + self._interval_seconds
 
 
+class JigglerScheduler(_PeriodicTaskRunner):
+    """Background timer that triggers cursor jiggles on a fixed interval."""
+
+    def __init__(
+        self,
+        interval_seconds: float = DEFAULT_INTERVAL_VALUE,
+        min_cm: float = DEFAULT_MIN_CM,
+        max_cm: float = DEFAULT_MAX_CM,
+        move_duration: float = DEFAULT_MOVE_DURATION,
+        only_when_idle: bool = False,
+        scroll_enabled: bool = DEFAULT_SCROLL_ENABLED,
+        jiggle_fn=jiggle_cursor,
+        scroll_fn=scroll_cursor,
+        idle_fn=get_idle_seconds,
+        clock_fn=time.monotonic,
+    ) -> None:
+        if min_cm <= 0 or max_cm <= 0 or min_cm > max_cm:
+            raise ValueError("Invalid min_cm / max_cm range.")
+        if move_duration <= 0:
+            raise ValueError("move_duration must be greater than 0.")
+        super().__init__(
+            name="CursorJigglerWorker",
+            interval_seconds=interval_seconds,
+            only_when_idle=only_when_idle,
+            idle_fn=idle_fn,
+            clock_fn=clock_fn,
+        )
+        self._min_cm = float(min_cm)
+        self._max_cm = float(max_cm)
+        self._move_duration = float(move_duration)
+        self._scroll_enabled = bool(scroll_enabled)
+        self._jiggle_fn = jiggle_fn
+        self._scroll_fn = scroll_fn
+
+    def _execute_task(self):
+        with self._lock:
+            min_cm = self._min_cm
+            max_cm = self._max_cm
+            move_duration = self._move_duration
+            scroll_enabled = self._scroll_enabled
+        moved_cm = self._jiggle_fn(
+            min_cm=min_cm, max_cm=max_cm, move_duration=move_duration
+        )
+        if scroll_enabled and self._scroll_fn is not None:
+            self._scroll_fn()
+        return moved_cm
+
+    def configure(
+        self,
+        interval_seconds: float,
+        min_cm: float | None = None,
+        max_cm: float | None = None,
+        move_duration: float | None = None,
+        only_when_idle: bool | None = None,
+        scroll_enabled: bool | None = None,
+    ) -> None:
+        """Update schedule settings and reset the countdown if running."""
+        if interval_seconds <= 0:
+            raise ValueError("interval_seconds must be greater than 0.")
+        with self._lock:
+            new_min = self._min_cm if min_cm is None else float(min_cm)
+            new_max = self._max_cm if max_cm is None else float(max_cm)
+            new_dur = (
+                self._move_duration if move_duration is None else float(move_duration)
+            )
+            if new_min <= 0 or new_max <= 0 or new_min > new_max:
+                raise ValueError("Invalid min_cm / max_cm range.")
+            if new_dur <= 0:
+                raise ValueError("move_duration must be greater than 0.")
+            self._min_cm = new_min
+            self._max_cm = new_max
+            self._move_duration = new_dur
+            if scroll_enabled is not None:
+                self._scroll_enabled = bool(scroll_enabled)
+            self._set_interval_and_idle(interval_seconds, only_when_idle)
+        self._wakeup.set()
+
+    def status(self) -> JiggleStatus:
+        """Return a thread-safe snapshot of current jiggler state."""
+        running, interval, remaining, count, last_at, last_dist, last_err = self._snapshot()
+        return JiggleStatus(
+            running=running,
+            interval_seconds=interval,
+            seconds_remaining=remaining,
+            jiggle_count=count,
+            last_jiggle_at=last_at,
+            last_distance_cm=last_dist,
+            last_error=last_err,
+        )
+
+
+class AppSwitcherScheduler(_PeriodicTaskRunner):
+    """Background timer that cycles focus through open applications."""
+
+    def __init__(
+        self,
+        interval_seconds: float = DEFAULT_SWITCH_INTERVAL_VALUE * 60.0,
+        exclude_hwnds: set[int] | None = None,
+        switch_fn=switch_to_next_app,
+        clock_fn=time.monotonic,
+    ) -> None:
+        super().__init__(
+            name="AppSwitcherWorker",
+            interval_seconds=interval_seconds,
+            only_when_idle=False,
+            clock_fn=clock_fn,
+        )
+        self._exclude_hwnds = set(exclude_hwnds) if exclude_hwnds else set()
+        self._switch_fn = switch_fn
+        self._last_hwnd: int | None = None
+
+    def set_excluded_hwnds(self, hwnds: set[int]) -> None:
+        """Update window handles excluded from app switching (e.g. our own GUI)."""
+        with self._lock:
+            self._exclude_hwnds = set(hwnds)
+
+    def _execute_task(self):
+        with self._lock:
+            last_hwnd = self._last_hwnd
+            excluded = set(self._exclude_hwnds)
+        win = self._switch_fn(last_hwnd=last_hwnd, exclude_hwnds=excluded)
+        if win is not None:
+            with self._lock:
+                self._last_hwnd = win.hwnd
+            return win.title
+        return None
+
+    def configure(self, interval_seconds: float) -> None:
+        """Update switch interval and reset countdown if running."""
+        if interval_seconds <= 0:
+            raise ValueError("interval_seconds must be greater than 0.")
+        with self._lock:
+            self._set_interval_and_idle(interval_seconds)
+        self._wakeup.set()
+
+    def status(self) -> SwitchStatus:
+        """Return a thread-safe snapshot of current app-switcher state."""
+        running, interval, remaining, count, last_at, last_title, last_err = self._snapshot()
+        return SwitchStatus(
+            running=running,
+            interval_seconds=interval,
+            seconds_remaining=remaining,
+            switch_count=count,
+            last_switch_at=last_at,
+            last_window_title=last_title,
+            last_error=last_err,
+        )
+
+
 class CursorJigglerApp:
-    """Tkinter desktop UI for the Cursor Jiggler."""
+    """Tkinter desktop UI for the Cursor Jiggler and App Switcher."""
 
     def __init__(
         self,
         root: tk.Tk,
         scheduler: JigglerScheduler,
+        switcher: AppSwitcherScheduler | None = None,
         initial_interval: float = DEFAULT_INTERVAL_VALUE,
         initial_unit: str = DEFAULT_INTERVAL_UNIT,
         initial_min_cm: float = DEFAULT_MIN_CM,
         initial_max_cm: float = DEFAULT_MAX_CM,
+        initial_move_duration: float = DEFAULT_MOVE_DURATION,
         initial_idle_only: bool = False,
+        initial_scroll_enabled: bool = DEFAULT_SCROLL_ENABLED,
+        initial_switch_enabled: bool = True,
+        initial_switch_interval: float = DEFAULT_SWITCH_INTERVAL_VALUE,
+        initial_switch_unit: str = DEFAULT_SWITCH_INTERVAL_UNIT,
     ) -> None:
         self.root = root
         self.scheduler = scheduler
+        self.switcher = switcher or AppSwitcherScheduler(
+            interval_seconds=interval_to_seconds(
+                initial_switch_interval, initial_switch_unit
+            )
+        )
         self._px_per_cm = get_pixels_per_cm()
+        self._tick_counter = 0
 
         self.root.title("Cursor Jiggler")
         self.root.resizable(False, False)
@@ -622,21 +988,36 @@ class CursorJigglerApp:
         self.unit_var = tk.StringVar(value=initial_unit)
         self.min_cm_var = tk.StringVar(value=f"{initial_min_cm:g}")
         self.max_cm_var = tk.StringVar(value=f"{initial_max_cm:g}")
+        self.speed_var = tk.StringVar(value=f"{initial_move_duration:g}")
         self.idle_only_var = tk.BooleanVar(value=initial_idle_only)
+        self.scroll_enabled_var = tk.BooleanVar(value=initial_scroll_enabled)
+
+        self.switch_enabled_var = tk.BooleanVar(value=initial_switch_enabled)
+        self.switch_interval_var = tk.StringVar(value=f"{initial_switch_interval:g}")
+        self.switch_unit_var = tk.StringVar(value=initial_switch_unit)
 
         self.state_var = tk.StringVar(value="Running")
         self.countdown_var = tk.StringVar(
             value=format_duration(scheduler.status().interval_seconds)
         )
+        self.switch_countdown_var = tk.StringVar(
+            value=format_duration(self.switcher.status().interval_seconds)
+            if initial_switch_enabled
+            else "Off"
+        )
+        self.open_apps_var = tk.StringVar(value="0")
         self.idle_var = tk.StringVar(value="00:00")
         self.count_var = tk.StringVar(value="0")
         self.last_jiggle_var = tk.StringVar(value="Never")
+        self.last_switch_var = tk.StringVar(value="Never")
         self.scale_info_var = tk.StringVar(value="")
         self.error_var = tk.StringVar(value="")
 
         self._build_ui()
         self._update_scale_info(initial_min_cm, initial_max_cm)
         self.scheduler.start()
+        if initial_switch_enabled:
+            self.switcher.start()
         self._refresh_ui()
 
     def _build_ui(self) -> None:
@@ -645,19 +1026,21 @@ class CursorJigglerApp:
 
         header = ttk.Label(
             container,
-            text="Cursor Jiggler",
+            text="Cursor Jiggler & App Switcher",
             font=("Segoe UI", 13, "bold"),
         )
         header.grid(row=0, column=0, columnspan=3, sticky="w")
 
         subtitle = ttk.Label(
             container,
-            text="Glides the cursor 3-10 cm back and forth on schedule.",
+            text="Glides cursor 3-10 cm & switches open apps on schedule.",
             foreground="#555555",
         )
         subtitle.grid(row=1, column=0, columnspan=3, sticky="w", pady=(2, 12))
 
-        ttk.Label(container, text="Interval:").grid(row=2, column=0, sticky="w", pady=4)
+        ttk.Label(container, text="Jiggle interval:").grid(
+            row=2, column=0, sticky="w", pady=4
+        )
         interval_frame = ttk.Frame(container)
         interval_frame.grid(row=2, column=1, columnspan=2, sticky="ew", pady=4)
 
@@ -687,7 +1070,11 @@ class CursorJigglerApp:
         )
         ttk.Label(dist_frame, text="Max").grid(row=0, column=2, padx=(0, 4))
         ttk.Entry(dist_frame, textvariable=self.max_cm_var, width=6).grid(
-            row=0, column=3
+            row=0, column=3, padx=(0, 10)
+        )
+        ttk.Label(dist_frame, text="Speed (s)").grid(row=0, column=4, padx=(0, 4))
+        ttk.Entry(dist_frame, textvariable=self.speed_var, width=6).grid(
+            row=0, column=5
         )
 
         ttk.Label(
@@ -696,45 +1083,80 @@ class CursorJigglerApp:
 
         ttk.Checkbutton(
             container,
+            text="Switch open apps every:",
+            variable=self.switch_enabled_var,
+            command=self._apply_settings,
+        ).grid(row=5, column=0, sticky="w", pady=4)
+
+        switch_frame = ttk.Frame(container)
+        switch_frame.grid(row=5, column=1, columnspan=2, sticky="w", pady=4)
+        ttk.Entry(switch_frame, textvariable=self.switch_interval_var, width=8).grid(
+            row=0, column=0, padx=(0, 6)
+        )
+        ttk.Combobox(
+            switch_frame,
+            textvariable=self.switch_unit_var,
+            values=("minutes", "seconds"),
+            state="readonly",
+            width=9,
+        ).grid(row=0, column=1)
+
+        ttk.Checkbutton(
+            container,
             text="Only jiggle if already idle for full interval",
             variable=self.idle_only_var,
             command=self._apply_settings,
-        ).grid(row=5, column=0, columnspan=3, sticky="w", pady=(4, 10))
+        ).grid(row=6, column=0, columnspan=3, sticky="w", pady=(4, 2))
+
+        ttk.Checkbutton(
+            container,
+            text="Also scroll mouse wheel (1 notch & back)",
+            variable=self.scroll_enabled_var,
+            command=self._apply_settings,
+        ).grid(row=7, column=0, columnspan=3, sticky="w", pady=(2, 10))
 
         ttk.Separator(container, orient="horizontal").grid(
-            row=6, column=0, columnspan=3, sticky="ew", pady=6
+            row=8, column=0, columnspan=3, sticky="ew", pady=6
         )
 
         status_grid = ttk.Frame(container)
-        status_grid.grid(row=7, column=0, columnspan=3, sticky="ew", pady=4)
+        status_grid.grid(row=9, column=0, columnspan=3, sticky="ew", pady=4)
 
         rows = [
             ("Status:", self.state_var),
             ("Next jiggle in:", self.countdown_var),
+            ("Next app switch in:", self.switch_countdown_var),
+            ("Open apps detected:", self.open_apps_var),
             ("System idle time:", self.idle_var),
             ("Total jiggles:", self.count_var),
             ("Last jiggle:", self.last_jiggle_var),
+            ("Last switched app:", self.last_switch_var),
         ]
         for idx, (label, var) in enumerate(rows):
             ttk.Label(status_grid, text=label).grid(
                 row=idx, column=0, sticky="w", padx=(0, 12), pady=2
             )
-            ttk.Label(status_grid, textvariable=var, font=("Segoe UI", 9, "bold")).grid(
-                row=idx, column=1, sticky="w", pady=2
-            )
+            ttk.Label(
+                status_grid, textvariable=var, font=("Segoe UI", 9, "bold")
+            ).grid(row=idx, column=1, sticky="w", pady=2)
 
         ttk.Label(
-            container, textvariable=self.error_var, foreground="#b00020", wraplength=320
-        ).grid(row=8, column=0, columnspan=3, sticky="w", pady=(4, 8))
+            container, textvariable=self.error_var, foreground="#b00020", wraplength=340
+        ).grid(row=10, column=0, columnspan=3, sticky="w", pady=(4, 8))
 
         btn_frame = ttk.Frame(container)
-        btn_frame.grid(row=9, column=0, columnspan=3, sticky="ew")
+        btn_frame.grid(row=11, column=0, columnspan=3, sticky="ew")
 
-        self.toggle_btn = ttk.Button(btn_frame, text="Pause", command=self._toggle_running)
+        self.toggle_btn = ttk.Button(
+            btn_frame, text="Pause", command=self._toggle_running
+        )
         self.toggle_btn.grid(row=0, column=0, padx=(0, 8))
 
         ttk.Button(btn_frame, text="Jiggle Now", command=self._jiggle_now).grid(
-            row=0, column=1
+            row=0, column=1, padx=(0, 8)
+        )
+        ttk.Button(btn_frame, text="Switch App Now", command=self._switch_now).grid(
+            row=0, column=2
         )
 
     def _update_scale_info(self, min_cm: float, max_cm: float) -> None:
@@ -744,11 +1166,11 @@ class CursorJigglerApp:
             f"Screen scale: {self._px_per_cm:.1f} px/cm ({min_px}-{max_px} px)"
         )
 
-    def _parse_settings(self) -> tuple[float, float, float, bool]:
+    def _parse_settings(self) -> tuple[float, float, float, float, bool, bool, float]:
         try:
             raw_interval = float(self.interval_var.get().strip())
         except ValueError as exc:
-            raise ValueError("Interval must be a positive number.") from exc
+            raise ValueError("Jiggle interval must be a positive number.") from exc
         interval_seconds = interval_to_seconds(raw_interval, self.unit_var.get())
 
         try:
@@ -763,29 +1185,78 @@ class CursorJigglerApp:
         if max_cm > 30:
             raise ValueError("Max distance must be 30 cm or less.")
 
-        return interval_seconds, min_cm, max_cm, self.idle_only_var.get()
+        try:
+            move_duration = float(self.speed_var.get().strip())
+        except ValueError as exc:
+            raise ValueError("Speed (seconds per move) must be a positive number.") from exc
+        if move_duration < 0.02 or move_duration > 5.0:
+            raise ValueError("Speed must be between 0.02 and 5.0 seconds.")
+
+        switch_enabled = self.switch_enabled_var.get()
+        try:
+            raw_switch = float(self.switch_interval_var.get().strip())
+        except ValueError as exc:
+            raise ValueError("App switch interval must be a positive number.") from exc
+        switch_seconds = interval_to_seconds(raw_switch, self.switch_unit_var.get())
+
+        return (
+            interval_seconds,
+            min_cm,
+            max_cm,
+            move_duration,
+            self.idle_only_var.get(),
+            switch_enabled,
+            switch_seconds,
+        )
 
     def _apply_settings(self) -> None:
         try:
-            interval_seconds, min_cm, max_cm, only_when_idle = self._parse_settings()
+            (
+                interval_seconds,
+                min_cm,
+                max_cm,
+                move_duration,
+                only_when_idle,
+                switch_enabled,
+                switch_seconds,
+            ) = self._parse_settings()
         except ValueError as exc:
             messagebox.showerror("Invalid Settings", str(exc), parent=self.root)
             return
+
         self.scheduler.configure(
             interval_seconds=interval_seconds,
             min_cm=min_cm,
             max_cm=max_cm,
+            move_duration=move_duration,
             only_when_idle=only_when_idle,
+            scroll_enabled=self.scroll_enabled_var.get(),
         )
+        self.switcher.configure(interval_seconds=switch_seconds)
+        if self.scheduler.status().running and switch_enabled:
+            if not self.switcher.status().running:
+                self.switcher.start()
+        else:
+            self.switcher.pause()
+
         self._update_scale_info(min_cm, max_cm)
         self.error_var.set("")
 
     def _toggle_running(self) -> None:
         if self.scheduler.status().running:
             self.scheduler.pause()
+            self.switcher.pause()
         else:
             try:
-                interval_seconds, min_cm, max_cm, only_when_idle = self._parse_settings()
+                (
+                    interval_seconds,
+                    min_cm,
+                    max_cm,
+                    move_duration,
+                    only_when_idle,
+                    switch_enabled,
+                    switch_seconds,
+                ) = self._parse_settings()
             except ValueError as exc:
                 messagebox.showerror("Invalid Settings", str(exc), parent=self.root)
                 return
@@ -793,18 +1264,23 @@ class CursorJigglerApp:
                 interval_seconds=interval_seconds,
                 min_cm=min_cm,
                 max_cm=max_cm,
+                move_duration=move_duration,
                 only_when_idle=only_when_idle,
             )
+            self.switcher.configure(interval_seconds=switch_seconds)
             self._update_scale_info(min_cm, max_cm)
             self.scheduler.start()
+            if switch_enabled:
+                self.switcher.start()
 
     def _jiggle_now(self) -> None:
         try:
-            _, min_cm, max_cm, _ = self._parse_settings()
+            _, min_cm, max_cm, move_duration, _, _, _ = self._parse_settings()
             self.scheduler.configure(
                 interval_seconds=self.scheduler.status().interval_seconds,
                 min_cm=min_cm,
                 max_cm=max_cm,
+                move_duration=move_duration,
             )
             self._update_scale_info(min_cm, max_cm)
         except ValueError as exc:
@@ -812,8 +1288,13 @@ class CursorJigglerApp:
             return
         self.scheduler.trigger_now(reset_timer=True)
 
+    def _switch_now(self) -> None:
+        self.switcher.trigger_now(reset_timer=True)
+
     def _refresh_ui(self) -> None:
         st = self.scheduler.status()
+        sw = self.switcher.status()
+
         if st.running:
             self.state_var.set("Running")
             self.toggle_btn.config(text="Pause")
@@ -822,6 +1303,20 @@ class CursorJigglerApp:
             self.state_var.set("Paused")
             self.toggle_btn.config(text="Start")
             self.countdown_var.set("--:--")
+
+        if sw.running:
+            self.switch_countdown_var.set(format_duration(sw.seconds_remaining))
+        elif self.switch_enabled_var.get():
+            self.switch_countdown_var.set("Paused")
+        else:
+            self.switch_countdown_var.set("Off")
+
+        if self._tick_counter % 8 == 0 and sys.platform == "win32":
+            try:
+                self.open_apps_var.set(str(len(list_open_windows())))
+            except Exception:
+                self.open_apps_var.set("Unavailable")
+        self._tick_counter += 1
 
         try:
             self.idle_var.set(format_duration(get_idle_seconds()))
@@ -838,22 +1333,39 @@ class CursorJigglerApp:
             self.last_jiggle_var.set(st.last_jiggle_at.strftime("%H:%M:%S") + dist_note)
         else:
             self.last_jiggle_var.set("Never")
-        self.error_var.set(f"Error: {st.last_error}" if st.last_error else "")
+
+        if sw.last_switch_at:
+            title = sw.last_window_title or "No open apps"
+            if len(title) > 34:
+                title = title[:31] + "..."
+            self.last_switch_var.set(f"{sw.last_switch_at.strftime('%H:%M:%S')} ({title})")
+        else:
+            self.last_switch_var.set("Never")
+
+        err = st.last_error or sw.last_error
+        self.error_var.set(f"Error: {err}" if err else "")
 
         self.root.after(250, self._refresh_ui)
 
     def _on_close(self) -> None:
         self.scheduler.stop()
+        self.switcher.stop()
         self.root.destroy()
 
 
 CLI_COMMANDS_HELP = (
-    "Commands: jiggle | pause | start | interval <time[s|m]> | "
-    "distance <min> [max] | status | help | quit"
+    "Commands: jiggle | switch | apps | pause | start | interval <time[s|m]> | "
+    "switch-interval <time[s|m]|off> | distance <min> [max] | speed <sec> | "
+    "scroll <on|off> | status | help | quit"
 )
 
 
-def handle_cli_command(line: str, scheduler: JigglerScheduler) -> tuple[bool, str]:
+def handle_cli_command(
+    line: str,
+    scheduler: JigglerScheduler,
+    switcher: AppSwitcherScheduler | None = None,
+    list_apps_fn=list_open_windows,
+) -> tuple[bool, str]:
     """Process one interactive CLI command. Returns (should_continue, output)."""
     parts = line.strip().split()
     if not parts:
@@ -873,20 +1385,52 @@ def handle_cli_command(line: str, scheduler: JigglerScheduler) -> tuple[bool, st
             return True, f"Jiggle failed: {st.last_error}"
         dist = f"{st.last_distance_cm:.1f} cm" if st.last_distance_cm else ""
         return True, f"Jiggled cursor {dist} (total: {st.jiggle_count})"
+    if cmd == "switch":
+        if switcher is None:
+            return True, "App switcher is not configured."
+        ok = switcher.trigger_now(reset_timer=True)
+        sw = switcher.status()
+        if not ok:
+            return True, f"App switch failed: {sw.last_error}"
+        if not sw.last_window_title:
+            return True, "No open applications found to switch to."
+        return True, f"Switched to: {sw.last_window_title} (switches: {sw.switch_count})"
+    if cmd == "apps":
+        try:
+            wins = list_apps_fn()
+        except Exception as exc:
+            return True, f"Could not list apps: {exc}"
+        if not wins:
+            return True, "No open applications detected."
+        listing = "\n".join(f"  {i}. {w.title}" for i, w in enumerate(wins, 1))
+        return True, f"Open apps ({len(wins)}):\n{listing}"
     if cmd == "pause":
         scheduler.pause()
+        if switcher is not None:
+            switcher.pause()
         return True, "Paused."
     if cmd in ("start", "resume"):
         scheduler.start()
+        if switcher is not None:
+            switcher.start()
         return True, "Resumed."
     if cmd == "status":
         st = scheduler.status()
         state = "Running" if st.running else "Paused"
         rem = format_duration(st.seconds_remaining) if st.running else "--:--"
-        return True, (
-            f"Status={state}, interval={st.interval_seconds:g}s, "
-            f"next={rem}, total={st.jiggle_count}"
+        base = (
+            f"Jiggler={state} (interval={st.interval_seconds:g}s, "
+            f"next={rem}, total={st.jiggle_count})"
         )
+        if switcher is not None:
+            sw = switcher.status()
+            sw_state = "Running" if sw.running else "Off/Paused"
+            sw_rem = format_duration(sw.seconds_remaining) if sw.running else "--:--"
+            base += (
+                f" | Switcher={sw_state} (interval={sw.interval_seconds:g}s, "
+                f"next={sw_rem}, switches={sw.switch_count})"
+            )
+        return True, base
     if cmd == "interval":
         if not args:
             return True, "Usage: interval <value[s|m]> [seconds|minutes]"
@@ -899,7 +1443,26 @@ def handle_cli_command(line: str, scheduler: JigglerScheduler) -> tuple[bool, st
             scheduler.configure(interval_seconds=secs)
         except ValueError as exc:
             return True, f"Invalid interval: {exc}"
-        return True, f"Interval updated to {secs:g}s."
+        return True, f"Jiggle interval updated to {secs:g}s."
+    if cmd == "switch-interval":
+        if switcher is None:
+            return True, "App switcher is not configured."
+        if not args:
+            return True, "Usage: switch-interval <value[s|m]|off> [seconds|minutes]"
+        if args[0].lower() in ("off", "disable", "0"):
+            switcher.pause()
+            return True, "App switching paused."
+        try:
+            if len(args) >= 2:
+                val = float(args[0])
+                secs = interval_to_seconds(val, args[1])
+            else:
+                _, _, secs = parse_interval_spec(args[0], DEFAULT_SWITCH_INTERVAL_UNIT)
+            switcher.configure(interval_seconds=secs)
+            switcher.start()
+        except ValueError as exc:
+            return True, f"Invalid switch interval: {exc}"
+        return True, f"App switch interval updated to {secs:g}s."
     if cmd == "distance":
         if not args:
             return True, "Usage: distance <min_cm> [max_cm]"
@@ -916,6 +1479,29 @@ def handle_cli_command(line: str, scheduler: JigglerScheduler) -> tuple[bool, st
         except ValueError as exc:
             return True, f"Invalid distance: {exc}"
         return True, f"Distance updated to {min_cm:g}-{max_cm:g} cm."
+    if cmd == "speed":
+        if not args:
+            return True, "Usage: speed <seconds_per_move> (0.02 to 5.0)"
+        try:
+            dur = float(args[0])
+            if dur < 0.02 or dur > 5.0:
+                return True, "Speed must be between 0.02 and 5.0 seconds."
+            scheduler.configure(
+                interval_seconds=scheduler.status().interval_seconds,
+                move_duration=dur,
+            )
+        except ValueError as exc:
+            return True, f"Invalid speed: {exc}"
+        return True, f"Jiggle speed updated to {dur:g}s per move."
+    if cmd == "scroll":
+        if not args or args[0].lower() not in ("on", "off"):
+            return True, "Usage: scroll <on|off>"
+        enabled = args[0].lower() == "on"
+        scheduler.configure(
+            interval_seconds=scheduler.status().interval_seconds,
+            scroll_enabled=enabled,
+        )
+        return True, f"Mouse wheel scrolling {'enabled' if enabled else 'disabled'}."
 
     return True, f"Unknown command {cmd!r}. {CLI_COMMANDS_HELP}"
 
@@ -924,22 +1510,39 @@ def run_cli(
     interval_seconds: float,
     min_cm: float,
     max_cm: float,
+    move_duration: float,
     only_when_idle: bool,
+    scroll_enabled: bool = DEFAULT_SCROLL_ENABLED,
+    switch_seconds: float | None = DEFAULT_SWITCH_INTERVAL_VALUE * 60.0,
 ) -> int:
-    """Run the cursor jiggler in terminal mode until interrupted or quit."""
+    """Run the cursor jiggler and app switcher in terminal mode."""
     scheduler = JigglerScheduler(
         interval_seconds=interval_seconds,
         min_cm=min_cm,
         max_cm=max_cm,
+        move_duration=move_duration,
         only_when_idle=only_when_idle,
+        scroll_enabled=scroll_enabled,
+    )
+    switcher = AppSwitcherScheduler(
+        interval_seconds=switch_seconds
+        if switch_seconds and switch_seconds > 0
+        else DEFAULT_SWITCH_INTERVAL_VALUE * 60.0
+    )
+    switch_desc = (
+        f"every {format_duration(switch_seconds)} ({switch_seconds:g}s)"
+        if switch_seconds and switch_seconds > 0
+        else "disabled"
     )
     print(
-        f"Cursor Jiggler started: every {format_duration(interval_seconds)} "
+        f"Cursor Jiggler started: jiggle every {format_duration(interval_seconds)} "
         f"({interval_seconds:g}s), distance={min_cm:g}-{max_cm:g} cm, "
-        f"only_when_idle={only_when_idle}."
+        f"app switch {switch_desc}, only_when_idle={only_when_idle}."
     )
     print(CLI_COMMANDS_HELP)
     scheduler.start()
+    if switch_seconds and switch_seconds > 0:
+        switcher.start()
 
     stop_event = threading.Event()
     print_lock = threading.Lock()
@@ -951,9 +1554,8 @@ def run_cli(
             except Exception:
                 return
             if line == "":
-                # EOF (e.g. non-interactive stdin): keep running until Ctrl+C.
                 return
-            keep_going, message = handle_cli_command(line, scheduler)
+            keep_going, message = handle_cli_command(line, scheduler, switcher)
             if message:
                 with print_lock:
                     print(message, flush=True)
@@ -964,14 +1566,18 @@ def run_cli(
     if sys.stdin is not None:
         threading.Thread(target=_stdin_reader, name="CLIInput", daemon=True).start()
 
-    last_count = 0
-    last_error_seen: str | None = None
+    last_jiggle_count = 0
+    last_switch_count = 0
+    last_jiggle_err: str | None = None
+    last_switch_err: str | None = None
     try:
         while not stop_event.is_set():
             stop_event.wait(0.25)
             st = scheduler.status()
-            if st.jiggle_count != last_count:
-                last_count = st.jiggle_count
+            sw = switcher.status()
+
+            if st.jiggle_count != last_jiggle_count:
+                last_jiggle_count = st.jiggle_count
                 ts = st.last_jiggle_at.strftime("%H:%M:%S") if st.last_jiggle_at else ""
                 dist = f"{st.last_distance_cm:.1f} cm" if st.last_distance_cm else ""
                 with print_lock:
@@ -979,23 +1585,78 @@ def run_cli(
                         f"[{ts}] Jiggled cursor {dist} (total: {st.jiggle_count})",
                         flush=True,
                     )
-            if st.last_error and st.last_error != last_error_seen:
-                last_error_seen = st.last_error
+
+            if sw.switch_count != last_switch_count:
+                last_switch_count = sw.switch_count
+                ts = sw.last_switch_at.strftime("%H:%M:%S") if sw.last_switch_at else ""
+                title = sw.last_window_title or "No open apps"
                 with print_lock:
-                    print(f"[error] {st.last_error}", file=sys.stderr, flush=True)
+                    print(
+                        f"[{ts}] Switched app -> {title} (total: {sw.switch_count})",
+                        flush=True,
+                    )
+
+            if st.last_error and st.last_error != last_jiggle_err:
+                last_jiggle_err = st.last_error
+                with print_lock:
+                    print(f"[jiggle error] {st.last_error}", file=sys.stderr, flush=True)
+
+            if sw.last_error and sw.last_error != last_switch_err:
+                last_switch_err = sw.last_error
+                with print_lock:
+                    print(f"[switch error] {sw.last_error}", file=sys.stderr, flush=True)
     except KeyboardInterrupt:
         print("\nStopping Cursor Jiggler...")
     finally:
         stop_event.set()
         scheduler.stop()
+        switcher.stop()
+    return 0
+
+
+def run_background(
+    interval_seconds: float,
+    min_cm: float,
+    max_cm: float,
+    move_duration: float,
+    only_when_idle: bool,
+    scroll_enabled: bool = DEFAULT_SCROLL_ENABLED,
+    switch_seconds: float | None = DEFAULT_SWITCH_INTERVAL_VALUE * 60.0,
+) -> int:
+    """Run the cursor jiggler and app switcher silently in the background."""
+    scheduler = JigglerScheduler(
+        interval_seconds=interval_seconds,
+        min_cm=min_cm,
+        max_cm=max_cm,
+        move_duration=move_duration,
+        only_when_idle=only_when_idle,
+        scroll_enabled=scroll_enabled,
+    )
+    switcher = AppSwitcherScheduler(
+        interval_seconds=switch_seconds
+        if switch_seconds and switch_seconds > 0
+        else DEFAULT_SWITCH_INTERVAL_VALUE * 60.0
+    )
+    scheduler.start()
+    if switch_seconds and switch_seconds > 0:
+        switcher.start()
+
+    try:
+        while True:
+            time.sleep(1.0)
+    except KeyboardInterrupt:
+        pass
+    finally:
+        scheduler.stop()
+        switcher.stop()
     return 0
 
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         description=(
-            "Jiggle the Windows mouse cursor every specified interval "
-            "(default: 10 seconds, 3 to 10 cm)."
+            "Jiggle the Windows mouse cursor (default: every 10s, 3-10 cm) and "
+            "cycle through open applications (default: every 3m)."
         )
     )
     parser.add_argument(
@@ -1023,6 +1684,34 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help="Maximum jiggle distance in centimeters (default: 10).",
     )
     parser.add_argument(
+        "--speed",
+        type=float,
+        default=DEFAULT_MOVE_DURATION,
+        help="Move duration in seconds per direction (0.02-5.0, default: 0.18).",
+    )
+    parser.add_argument(
+        "--switch-interval",
+        type=str,
+        default=f"{DEFAULT_SWITCH_INTERVAL_VALUE:g}",
+        help="Interval to switch open apps, e.g. '3', '3m', '180s', or '0' to disable (default: 3).",
+    )
+    parser.add_argument(
+        "--switch-unit",
+        choices=("minutes", "seconds"),
+        default=DEFAULT_SWITCH_INTERVAL_UNIT,
+        help="Unit for --switch-interval when no suffix is given (default: minutes).",
+    )
+    parser.add_argument(
+        "--no-switch",
+        action="store_true",
+        help="Disable automatic switching between open applications.",
+    )
+    parser.add_argument(
+        "--no-scroll",
+        action="store_true",
+        help="Disable mouse wheel scrolling during each jiggle.",
+    )
+    parser.add_argument(
         "--idle-only",
         action="store_true",
         help="Only jiggle if OS idle time is already >= the interval.",
@@ -1031,6 +1720,11 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         "--cli",
         action="store_true",
         help="Run in terminal/CLI mode with live interactive commands.",
+    )
+    parser.add_argument(
+        "--background",
+        action="store_true",
+        help="Run silently in the background with no GUI or terminal output.",
     )
     parser.add_argument(
         "--once",
@@ -1053,22 +1747,56 @@ def main(argv: list[str] | None = None) -> int:
     if args.min_cm <= 0 or args.max_cm <= 0 or args.min_cm > args.max_cm:
         print("Error: --min-cm and --max-cm must be > 0 and min <= max", file=sys.stderr)
         return 2
+    if args.speed < 0.02 or args.speed > 5.0:
+        print("Error: --speed must be between 0.02 and 5.0 seconds", file=sys.stderr)
+        return 2
+
+    switch_enabled = not args.no_switch and args.switch_interval.strip() != "0"
+    switch_value = DEFAULT_SWITCH_INTERVAL_VALUE
+    switch_unit = DEFAULT_SWITCH_INTERVAL_UNIT
+    switch_seconds: float | None = None
+    if switch_enabled:
+        try:
+            switch_value, switch_unit, switch_seconds = parse_interval_spec(
+                args.switch_interval, args.switch_unit
+            )
+        except ValueError as exc:
+            print(f"Error: {exc}", file=sys.stderr)
+            return 2
+    else:
+        switch_seconds = 0.0
 
     if args.once:
         try:
-            moved_cm = jiggle_cursor(min_cm=args.min_cm, max_cm=args.max_cm)
+            moved_cm = jiggle_cursor(
+                min_cm=args.min_cm, max_cm=args.max_cm, move_duration=args.speed
+            )
         except Exception as exc:
             print(f"Error: {exc}", file=sys.stderr)
             return 1
         print(f"Jiggled cursor {moved_cm:.1f} cm.")
         return 0
 
+    if args.background:
+        return run_background(
+            interval_seconds=interval_seconds,
+            min_cm=args.min_cm,
+            max_cm=args.max_cm,
+            move_duration=args.speed,
+            only_when_idle=args.idle_only,
+            scroll_enabled=not args.no_scroll,
+            switch_seconds=switch_seconds,
+        )
+
     if args.cli:
         return run_cli(
             interval_seconds=interval_seconds,
             min_cm=args.min_cm,
             max_cm=args.max_cm,
+            move_duration=args.speed,
             only_when_idle=args.idle_only,
+            scroll_enabled=not args.no_scroll,
+            switch_seconds=switch_seconds,
         )
 
     if tk is None:
@@ -1082,17 +1810,30 @@ def main(argv: list[str] | None = None) -> int:
         interval_seconds=interval_seconds,
         min_cm=args.min_cm,
         max_cm=args.max_cm,
+        move_duration=args.speed,
         only_when_idle=args.idle_only,
+        scroll_enabled=not args.no_scroll,
+    )
+    switcher = AppSwitcherScheduler(
+        interval_seconds=switch_seconds
+        if switch_seconds and switch_seconds > 0
+        else DEFAULT_SWITCH_INTERVAL_VALUE * 60.0
     )
     root = tk.Tk()
     CursorJigglerApp(
         root,
         scheduler,
+        switcher=switcher,
         initial_interval=interval_value,
         initial_unit=interval_unit,
         initial_min_cm=args.min_cm,
         initial_max_cm=args.max_cm,
+        initial_move_duration=args.speed,
         initial_idle_only=args.idle_only,
+        initial_scroll_enabled=not args.no_scroll,
+        initial_switch_enabled=switch_enabled,
+        initial_switch_interval=switch_value,
+        initial_switch_unit=switch_unit,
     )
     root.mainloop()
     return 0

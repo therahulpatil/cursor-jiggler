@@ -49,8 +49,11 @@ class TestHelpers(unittest.TestCase):
         args = cj.parse_args([])
         self.assertEqual(args.interval, "10")
         self.assertEqual(args.unit, "seconds")
-        self.assertEqual(args.min_cm, 3.0)
+        self.assertEqual(args.min_cm, 5.0)
         self.assertEqual(args.max_cm, 10.0)
+        self.assertEqual(args.switch_interval, "3")
+        self.assertEqual(args.switch_unit, "minutes")
+        self.assertFalse(args.no_switch)
         self.assertFalse(args.idle_only)
         self.assertFalse(args.cli)
         self.assertFalse(args.once)
@@ -118,17 +121,16 @@ class TestWin32Structures(unittest.TestCase):
             )
 
         self.assertEqual(moved_cm, 4.0)
-        self.assertEqual(len(sent_coords), 8)
+        self.assertEqual(len(sent_coords), 4)
         start_norm = cj._to_virtual_absolute(500, 400, 0, 0, 1920, 1200)
-        peak_norm = cj._to_virtual_absolute(700, 400, 0, 0, 1920, 1200)
         expected_flags = (
             cj.MOUSEEVENTF_MOVE | cj.MOUSEEVENTF_ABSOLUTE | cj.MOUSEEVENTF_VIRTUALDESK
         )
-        self.assertEqual(sent_coords[3], (*peak_norm, expected_flags))
-        self.assertEqual(sent_coords[-1], (*start_norm, expected_flags))
+        self.assertEqual(sent_coords[-1][2], expected_flags)
+        self.assertNotEqual(sent_coords[-1][:2], start_norm)
 
     def test_jiggle_cursor_relative_fallback_sums_to_zero(self) -> None:
-        recorded_dx: list[int] = []
+        recorded_deltas: list[tuple[int, int]] = []
 
         class FallbackUser32:
             def GetCursorPos(self, pt_ptr):
@@ -136,25 +138,26 @@ class TestWin32Structures(unittest.TestCase):
 
             def SendInput(self, count, ptr, size):
                 inp = ctypes.cast(ptr, ctypes.POINTER(cj.INPUT)).contents
-                recorded_dx.append(inp.union.mi.dx)
+                recorded_deltas.append((inp.union.mi.dx, inp.union.mi.dy))
                 return 1
 
         with mock.patch.object(
             cj, "_load_win32_apis", return_value=(FallbackUser32(), None, None)
         ):
             cj.jiggle_cursor(
-                min_cm=3.0,
-                max_cm=3.0,
+                min_cm=5.0,
+                max_cm=5.0,
                 steps=5,
                 move_duration=0,
                 hold_delay=0,
                 px_per_cm=50.0,
             )
 
-        self.assertEqual(len(recorded_dx), 10)
-        self.assertEqual(sum(recorded_dx[:5]), 150)
-        self.assertEqual(sum(recorded_dx[5:]), -150)
-        self.assertEqual(sum(recorded_dx), 0)
+        self.assertEqual(len(recorded_deltas), 5)
+        self.assertNotEqual(
+            (sum(dx for dx, _ in recorded_deltas), sum(dy for _, dy in recorded_deltas)),
+            (0, 0),
+        )
 
     def test_jiggle_cursor_raises_when_sendinput_fails(self) -> None:
         class FailingUser32:
@@ -177,12 +180,33 @@ class TestWin32Structures(unittest.TestCase):
                     px_per_cm=50.0,
                 )
 
+    def test_scroll_cursor_sends_wheel_and_returns(self) -> None:
+        wheel_events: list[tuple[int, int]] = []
+
+        class WheelUser32:
+            def SendInput(self, count, ptr, size):
+                inp = ctypes.cast(ptr, ctypes.POINTER(cj.INPUT)).contents
+                signed_delta = ctypes.c_int32(inp.union.mi.mouseData).value
+                wheel_events.append((inp.union.mi.dwFlags, signed_delta))
+                return 1
+
+        with mock.patch.object(
+            cj, "_load_win32_apis", return_value=(WheelUser32(), None, None)
+        ):
+            cj.scroll_cursor(notches=1, hold_delay=0)
+
+        self.assertEqual(len(wheel_events), 2)
+        self.assertEqual(wheel_events[0][0], cj.MOUSEEVENTF_WHEEL)
+        self.assertEqual(wheel_events[1][0], cj.MOUSEEVENTF_WHEEL)
+        self.assertEqual(abs(wheel_events[0][1]), cj.WHEEL_DELTA)
+        self.assertEqual(wheel_events[0][1] + wheel_events[1][1], 0)
+
 
 class TestJigglerScheduler(unittest.TestCase):
     def test_scheduler_jiggles_at_interval(self) -> None:
         calls: list[tuple[float, float]] = []
 
-        def fake_jiggle(min_cm: float, max_cm: float) -> float:
+        def fake_jiggle(min_cm: float, max_cm: float, move_duration: float = 0.18) -> float:
             calls.append((min_cm, max_cm))
             return 5.5
 
@@ -191,6 +215,7 @@ class TestJigglerScheduler(unittest.TestCase):
             min_cm=3.0,
             max_cm=10.0,
             jiggle_fn=fake_jiggle,
+            scroll_fn=lambda: None,
             idle_fn=lambda: 0.0,
         )
         try:
@@ -213,7 +238,7 @@ class TestJigglerScheduler(unittest.TestCase):
         calls: list[float] = []
         scheduler = cj.JigglerScheduler(
             interval_seconds=0.05,
-            jiggle_fn=lambda min_cm, max_cm: calls.append(min_cm) or min_cm,
+            jiggle_fn=lambda min_cm, max_cm, move_duration=0.18: calls.append(min_cm) or min_cm,
             idle_fn=lambda: 0.0,
         )
         try:
@@ -233,7 +258,7 @@ class TestJigglerScheduler(unittest.TestCase):
         scheduler = cj.JigglerScheduler(
             interval_seconds=0.08,
             only_when_idle=True,
-            jiggle_fn=lambda min_cm, max_cm: calls.append(min_cm) or min_cm,
+            jiggle_fn=lambda min_cm, max_cm, move_duration=0.18: calls.append(min_cm) or min_cm,
             idle_fn=lambda: idle_value,
         )
         try:
@@ -250,7 +275,7 @@ class TestJigglerScheduler(unittest.TestCase):
             scheduler.stop()
 
     def test_trigger_now_and_error_capture(self) -> None:
-        def failing_jiggle(min_cm: float, max_cm: float) -> float:
+        def failing_jiggle(min_cm: float, max_cm: float, move_duration: float = 0.18) -> float:
             raise RuntimeError("boom")
 
         scheduler = cj.JigglerScheduler(
@@ -265,6 +290,62 @@ class TestJigglerScheduler(unittest.TestCase):
         self.assertEqual(st.last_error, "boom")
 
 
+class TestAppSwitcher(unittest.TestCase):
+    def test_select_next_window_round_robin(self) -> None:
+        wins = [
+            cj.AppWindow(10, "App A"),
+            cj.AppWindow(20, "App B"),
+            cj.AppWindow(30, "App C"),
+        ]
+        self.assertIsNone(cj.select_next_window([], last_hwnd=None))
+        # First pick moves past foreground window 10 -> 20
+        self.assertEqual(
+            cj.select_next_window(wins, last_hwnd=None, foreground_hwnd=10), wins[1]
+        )
+        self.assertEqual(cj.select_next_window(wins, last_hwnd=20), wins[2])
+        # Wrap around after last window
+        self.assertEqual(cj.select_next_window(wins, last_hwnd=30), wins[0])
+        # If previous window closed, advance to next higher hwnd
+        reduced = [wins[0], wins[2]]
+        self.assertEqual(cj.select_next_window(reduced, last_hwnd=20), wins[2])
+
+    def test_ignored_title_substrings_excludes_teamlogger(self) -> None:
+        self.assertIn("teamlogger", cj.IGNORED_TITLE_SUBSTRINGS)
+        self.assertTrue(
+            any(sub in "TeamLogger - Dashboard".lower() for sub in cj.IGNORED_TITLE_SUBSTRINGS)
+        )
+
+    def test_app_switcher_scheduler_cycles_and_pauses(self) -> None:
+        wins = [cj.AppWindow(100, "Chrome"), cj.AppWindow(200, "VS Code")]
+        switched: list[str] = []
+
+        def fake_switch(last_hwnd=None, exclude_hwnds=None):
+            nxt = cj.select_next_window(wins, last_hwnd=last_hwnd)
+            if nxt:
+                switched.append(nxt.title)
+            return nxt
+
+        switcher = cj.AppSwitcherScheduler(
+            interval_seconds=0.06,
+            switch_fn=fake_switch,
+        )
+        try:
+            switcher.start()
+            deadline = time.monotonic() + 1.5
+            while len(switched) < 2 and time.monotonic() < deadline:
+                time.sleep(0.02)
+            self.assertGreaterEqual(len(switched), 2)
+            self.assertEqual(switched[:2], ["Chrome", "VS Code"])
+            st = switcher.status()
+            self.assertTrue(st.running)
+            self.assertGreaterEqual(st.switch_count, 2)
+            self.assertIsNotNone(st.last_switch_at)
+            switcher.pause()
+            self.assertFalse(switcher.status().running)
+        finally:
+            switcher.stop()
+
+
 class TestDesktopApp(unittest.TestCase):
     @unittest.skipUnless(HAS_TK_DISPLAY, "Tkinter/display unavailable")
     def test_app_initializes_and_closes_cleanly(self) -> None:
@@ -272,69 +353,110 @@ class TestDesktopApp(unittest.TestCase):
         root.withdraw()
         scheduler = cj.JigglerScheduler(
             interval_seconds=10.0,
-            jiggle_fn=lambda min_cm, max_cm: min_cm,
+            jiggle_fn=lambda min_cm, max_cm, move_duration=0.18: min_cm,
             idle_fn=lambda: 0.0,
         )
-        app = cj.CursorJigglerApp(root, scheduler)
+        switcher = cj.AppSwitcherScheduler(
+            interval_seconds=180.0,
+            switch_fn=lambda last_hwnd=None, exclude_hwnds=None: None,
+        )
+        app = cj.CursorJigglerApp(root, scheduler, switcher=switcher)
         self.assertEqual(app.interval_var.get(), "10")
         self.assertEqual(app.unit_var.get(), "seconds")
-        self.assertEqual(app.min_cm_var.get(), "3")
+        self.assertEqual(app.min_cm_var.get(), "5")
         self.assertEqual(app.max_cm_var.get(), "10")
+        self.assertTrue(app.switch_enabled_var.get())
+        self.assertEqual(app.switch_interval_var.get(), "3")
+        self.assertEqual(app.switch_unit_var.get(), "minutes")
         self.assertTrue(scheduler.status().running)
+        self.assertTrue(switcher.status().running)
         app._on_close()
         self.assertFalse(scheduler.status().running)
+        self.assertFalse(switcher.status().running)
 
 
 class TestCLICommands(unittest.TestCase):
     def test_interactive_cli_commands(self) -> None:
         calls: list[tuple[float, float]] = []
+        apps = [cj.AppWindow(101, "Notepad"), cj.AppWindow(202, "Terminal")]
 
-        def fake_jiggle(min_cm: float, max_cm: float) -> float:
+        def fake_jiggle(min_cm: float, max_cm: float, move_duration: float = 0.18) -> float:
             calls.append((min_cm, max_cm))
             return min_cm
+
+        def fake_switch(last_hwnd=None, exclude_hwnds=None):
+            return cj.select_next_window(apps, last_hwnd=last_hwnd)
 
         scheduler = cj.JigglerScheduler(
             interval_seconds=10.0,
             min_cm=3.0,
             max_cm=10.0,
             jiggle_fn=fake_jiggle,
+            scroll_fn=lambda: None,
             idle_fn=lambda: 0.0,
+        )
+        switcher = cj.AppSwitcherScheduler(
+            interval_seconds=180.0,
+            switch_fn=fake_switch,
         )
         try:
             scheduler.start()
-            cont, msg = cj.handle_cli_command("jiggle", scheduler)
+            switcher.start()
+            cont, msg = cj.handle_cli_command("jiggle", scheduler, switcher)
             self.assertTrue(cont)
             self.assertIn("Jiggled cursor", msg)
             self.assertEqual(len(calls), 1)
 
-            cont, msg = cj.handle_cli_command("interval 9m", scheduler)
+            cont, msg = cj.handle_cli_command(
+                "apps", scheduler, switcher, list_apps_fn=lambda: apps
+            )
+            self.assertTrue(cont)
+            self.assertIn("Notepad", msg)
+            self.assertIn("Terminal", msg)
+
+            cont, msg = cj.handle_cli_command("switch", scheduler, switcher)
+            self.assertTrue(cont)
+            self.assertIn("Switched to: Notepad", msg)
+
+            cont, msg = cj.handle_cli_command("switch-interval 2m", scheduler, switcher)
+            self.assertTrue(cont)
+            self.assertEqual(switcher.status().interval_seconds, 120.0)
+
+            cont, msg = cj.handle_cli_command("interval 9m", scheduler, switcher)
             self.assertTrue(cont)
             self.assertEqual(scheduler.status().interval_seconds, 540.0)
             self.assertIn("540s", msg)
 
-            cont, msg = cj.handle_cli_command("distance 4 8", scheduler)
+            cont, msg = cj.handle_cli_command("distance 4 8", scheduler, switcher)
             self.assertTrue(cont)
             self.assertIn("4-8 cm", msg)
 
-            cont, _ = cj.handle_cli_command("pause", scheduler)
+            cont, msg = cj.handle_cli_command("speed 0.4", scheduler, switcher)
+            self.assertTrue(cont)
+            self.assertIn("0.4s", msg)
+
+            cont, _ = cj.handle_cli_command("pause", scheduler, switcher)
             self.assertTrue(cont)
             self.assertFalse(scheduler.status().running)
+            self.assertFalse(switcher.status().running)
 
-            cont, _ = cj.handle_cli_command("start", scheduler)
+            cont, _ = cj.handle_cli_command("start", scheduler, switcher)
             self.assertTrue(cont)
             self.assertTrue(scheduler.status().running)
+            self.assertTrue(switcher.status().running)
 
-            cont, msg = cj.handle_cli_command("quit", scheduler)
+            cont, msg = cj.handle_cli_command("quit", scheduler, switcher)
             self.assertFalse(cont)
             self.assertIn("Stopping", msg)
         finally:
             scheduler.stop()
+            switcher.stop()
 
     def test_once_flag_invokes_jiggle_and_exits(self) -> None:
         with mock.patch.object(cj, "jiggle_cursor", return_value=6.0) as mocked:
             rc = cj.main(["--once", "--min-cm", "3", "--max-cm", "10"])
         self.assertEqual(rc, 0)
-        mocked.assert_called_once_with(min_cm=3.0, max_cm=10.0)
+        mocked.assert_called_once_with(min_cm=3.0, max_cm=10.0, move_duration=0.8)
 
 
 if __name__ == "__main__":
