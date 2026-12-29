@@ -7,7 +7,7 @@ Guide for AI coding assistants working in this repository (`therahulpatil/cursor
 Zero-dependency Python (3.10+, tested on 3.12) Windows utility that simulates natural user activity through Win32 APIs (`ctypes` bindings to `user32`, `kernel32`, `gdi32`, and `dwmapi`):
 - **Human-like Cursor Movement:** Every `10s` (default), glides the cursor slowly (`0.8s`, `24` steps) from point A to point B `5–10 cm` away in a random 2D direction using smoothstep easing and a subtle quadratic arc, without returning to point A.
 - **Alternating Page Scrolling:** When enabled (default `True`), scrolls in one direction per cycle—`4–8` wheel notches UP on one cycle, then the exact same notch count DOWN on the next cycle.
-- **Open App Switching:** Every `3m` (default), cycles foreground focus round-robin across visible Alt-Tab-style application windows while excluding `"Program Manager"`, `"Cursor Jiggler"`, and any title matching `IGNORED_TITLE_SUBSTRINGS` (`("teamlogger",)`).
+- **Open App Switching:** Every `3m` (default), cycles foreground focus round-robin across visible Alt-Tab-style application windows while excluding `"Program Manager"`, `"Cursor Jiggler"`, any title matching `IGNORED_TITLE_SUBSTRINGS` (`"teamlogger"`, `"teamviewer"`, `"timeviewer"`, `"cursor jiggler"`, `"cursor_jiggler"`, `"jiggle.bat"`, `"start_cursor_jiggler"`, `"start_background"`, `"stop_background"`), the app's own PID/HWND, and its launching console/terminal HWND.
 - **Four Execution Modes:** Silent background (`--background`), Tkinter desktop UI (default), interactive terminal (`--cli`), and single shot (`--once`).
 
 ## Repository Files

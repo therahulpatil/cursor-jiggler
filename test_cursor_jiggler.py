@@ -342,9 +342,79 @@ class TestAppSwitcher(unittest.TestCase):
         self.assertEqual(cj.select_next_window(reduced, last_hwnd=20), wins[2])
 
     def test_ignored_title_substrings_excludes_teamlogger(self) -> None:
-        self.assertIn("teamlogger", cj.IGNORED_TITLE_SUBSTRINGS)
-        self.assertTrue(
-            any(sub in "TeamLogger - Dashboard".lower() for sub in cj.IGNORED_TITLE_SUBSTRINGS)
+        for title in (
+            "TeamLogger - Dashboard",
+            "TeamViewer",
+            "TimeViewer Remote",
+            "Cursor Jiggler",
+            "Command Prompt - python cursor_jiggler.py --cli",
+            "Administrator: jiggle.bat",
+            "Windows PowerShell - Start_Background.bat",
+        ):
+            self.assertTrue(
+                cj._is_ignored_window_title(title),
+                f"Expected {title!r} to be ignored",
+            )
+        self.assertFalse(cj._is_ignored_window_title("Google Chrome"))
+        self.assertFalse(cj._is_ignored_window_title("Visual Studio Code"))
+
+    def test_list_open_windows_filters_excluded_hwnd_pid_and_titles(self) -> None:
+        fake_windows = {
+            10: (1001, "Google Chrome"),
+            20: (1002, "TeamViewer"),
+            30: (1003, "TimeViewer"),
+            40: (1004, "TeamLogger"),
+            50: (1005, "Command Prompt - cursor_jiggler.py --cli"),
+            60: (9999, "Terminal"),  # excluded by PID 9999
+            70: (1007, "Windows PowerShell"),  # excluded by hwnd 70
+            80: (1008, "Notepad"),
+        }
+
+        class FakeUser32:
+            def EnumWindows(self, cb, lparam):
+                for hwnd in fake_windows:
+                    cb(hwnd, lparam)
+                return 1
+
+            def IsWindowVisible(self, hwnd):
+                return 1
+
+            def GetWindowThreadProcessId(self, hwnd, pid_ptr):
+                if pid_ptr:
+                    pid = ctypes.cast(pid_ptr, ctypes.POINTER(cj.wintypes.DWORD)).contents
+                    pid.value = fake_windows[hwnd][0]
+                return 1
+
+            def GetWindowTextLengthW(self, hwnd):
+                return len(fake_windows[hwnd][1])
+
+            def GetWindowLongW(self, hwnd, idx):
+                return 0
+
+            def GetWindow(self, hwnd, cmd):
+                return 0
+
+            def GetWindowTextW(self, hwnd, buf, max_count):
+                text = fake_windows[hwnd][1]
+                buf.value = text
+                return len(text)
+
+        def fake_winfunc(restype, *argtypes):
+            return lambda fn: fn
+
+        with (
+            mock.patch.object(
+                cj, "_load_win32_apis", return_value=(FakeUser32(), None, None)
+            ),
+            mock.patch.object(
+                cj.ctypes, "WINFUNCTYPE", create=True, side_effect=fake_winfunc
+            ),
+        ):
+            result = cj.list_open_windows(exclude_hwnds={70}, exclude_pids={9999})
+
+        self.assertEqual(
+            result,
+            [cj.AppWindow(10, "Google Chrome"), cj.AppWindow(80, "Notepad")],
         )
 
     def test_app_switcher_scheduler_cycles_and_pauses(self) -> None:
@@ -402,6 +472,9 @@ class TestDesktopApp(unittest.TestCase):
         self.assertEqual(app.switch_unit_var.get(), "minutes")
         self.assertTrue(scheduler.status().running)
         self.assertTrue(switcher.status().running)
+        ex_hwnds, ex_pids = switcher.exclusions()
+        self.assertIn(cj.os.getpid(), ex_pids)
+        self.assertTrue(len(ex_hwnds) >= 1)
         app._on_close()
         self.assertFalse(scheduler.status().running)
         self.assertFalse(switcher.status().running)

@@ -46,6 +46,7 @@ GWL_EXSTYLE = -20
 WS_EX_TOOLWINDOW = 0x00000080
 WS_EX_APPWINDOW = 0x00040000
 GW_OWNER = 4
+GA_ROOT = 2
 DWMWA_CLOAKED = 14
 SW_RESTORE = 9
 
@@ -64,7 +65,24 @@ DEFAULT_SCROLL_MIN_NOTCHES = 4
 DEFAULT_SCROLL_MAX_NOTCHES = 8
 DEFAULT_SCROLL_STEP_DELAY = 0.05
 IGNORED_WINDOW_TITLES = frozenset({"Program Manager", "Cursor Jiggler"})
-IGNORED_TITLE_SUBSTRINGS = ("teamlogger",)
+IGNORED_TITLE_SUBSTRINGS = (
+    "teamlogger",
+    "teamviewer",
+    "timeviewer",
+    "cursor jiggler",
+    "cursor_jiggler",
+    "jiggle.bat",
+    "start_cursor_jiggler",
+    "start_background",
+    "stop_background",
+)
+TERMINAL_WINDOW_CLASSES = frozenset(
+    {
+        "ConsoleWindowClass",
+        "CASCADIA_HOSTING_WINDOW_CLASS",
+        "mintty",
+    }
+)
 
 ULONG_PTR = ctypes.c_uint64 if ctypes.sizeof(ctypes.c_void_p) == 8 else ctypes.c_uint32
 
@@ -205,11 +223,17 @@ def _load_win32_apis():
     user32.GetWindowThreadProcessId.restype = wintypes.DWORD
     user32.AttachThreadInput.argtypes = (wintypes.DWORD, wintypes.DWORD, wintypes.BOOL)
     user32.AttachThreadInput.restype = wintypes.BOOL
+    user32.GetClassNameW.argtypes = (wintypes.HWND, wintypes.LPWSTR, ctypes.c_int)
+    user32.GetClassNameW.restype = ctypes.c_int
+    user32.GetAncestor.argtypes = (wintypes.HWND, wintypes.UINT)
+    user32.GetAncestor.restype = wintypes.HWND
 
     kernel32.GetTickCount.argtypes = ()
     kernel32.GetTickCount.restype = wintypes.DWORD
     kernel32.GetCurrentThreadId.argtypes = ()
     kernel32.GetCurrentThreadId.restype = wintypes.DWORD
+    kernel32.GetConsoleWindow.argtypes = ()
+    kernel32.GetConsoleWindow.restype = wintypes.HWND
 
     gdi32.GetDeviceCaps.argtypes = (wintypes.HDC, ctypes.c_int)
     gdi32.GetDeviceCaps.restype = ctypes.c_int
@@ -464,7 +488,61 @@ def _is_window_cloaked(dwmapi, hwnd: int) -> bool:
     return hr == 0 and cloaked.value != 0
 
 
-def list_open_windows(exclude_hwnds: set[int] | None = None) -> list[AppWindow]:
+def _is_ignored_window_title(title: str) -> bool:
+    """Return True if a window title should be skipped by the app switcher."""
+    cleaned = title.strip()
+    if not cleaned or cleaned in IGNORED_WINDOW_TITLES:
+        return True
+    lowered = cleaned.lower()
+    return any(sub in lowered for sub in IGNORED_TITLE_SUBSTRINGS)
+
+
+def _get_self_excluded_hwnds(
+    extra_hwnds: set[int] | None = None,
+    include_foreground_terminal: bool = False,
+) -> set[int]:
+    """Collect window handles belonging to our own UI, console, or launching shell."""
+    excluded: set[int] = set(extra_hwnds) if extra_hwnds else set()
+    if sys.platform != "win32":
+        return excluded
+    try:
+        user32, kernel32, _ = _load_win32_apis()
+    except Exception:
+        return excluded
+
+    try:
+        console_hwnd = int(kernel32.GetConsoleWindow() or 0)
+        if console_hwnd:
+            excluded.add(console_hwnd)
+    except Exception:
+        pass
+
+    if include_foreground_terminal:
+        try:
+            fg_hwnd = int(user32.GetForegroundWindow() or 0)
+            if fg_hwnd:
+                cls_buf = ctypes.create_unicode_buffer(256)
+                if user32.GetClassNameW(fg_hwnd, cls_buf, 256) > 0:
+                    if cls_buf.value in TERMINAL_WINDOW_CLASSES:
+                        excluded.add(fg_hwnd)
+        except Exception:
+            pass
+
+    for hwnd in list(excluded):
+        try:
+            root_hwnd = int(user32.GetAncestor(hwnd, GA_ROOT) or 0)
+            if root_hwnd:
+                excluded.add(root_hwnd)
+        except Exception:
+            pass
+
+    return excluded
+
+
+def list_open_windows(
+    exclude_hwnds: set[int] | None = None,
+    exclude_pids: set[int] | None = None,
+) -> list[AppWindow]:
     """Return visible Alt-Tab style application windows sorted stably by handle."""
     user32, _, _ = _load_win32_apis()
     try:
@@ -480,12 +558,18 @@ def list_open_windows(exclude_hwnds: set[int] | None = None) -> list[AppWindow]:
         dwmapi = None
 
     excluded = exclude_hwnds or set()
+    excluded_pids = exclude_pids or set()
     windows: list[AppWindow] = []
     WNDENUMPROC = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
 
     def _callback(hwnd: int, _lparam: int) -> bool:
         if hwnd in excluded or not user32.IsWindowVisible(hwnd):
             return True
+        if excluded_pids:
+            pid = wintypes.DWORD()
+            user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+            if int(pid.value) in excluded_pids:
+                return True
         length = user32.GetWindowTextLengthW(hwnd)
         if length <= 0:
             return True
@@ -500,11 +584,7 @@ def list_open_windows(exclude_hwnds: set[int] | None = None) -> list[AppWindow]:
         buf = ctypes.create_unicode_buffer(length + 1)
         user32.GetWindowTextW(hwnd, buf, length + 1)
         title = buf.value.strip()
-        if (
-            title
-            and title not in IGNORED_WINDOW_TITLES
-            and not any(sub in title.lower() for sub in IGNORED_TITLE_SUBSTRINGS)
-        ):
+        if not _is_ignored_window_title(title):
             windows.append(AppWindow(hwnd=int(hwnd), title=title))
         return True
 
@@ -556,9 +636,12 @@ def focus_window(hwnd: int) -> None:
 def switch_to_next_app(
     last_hwnd: int | None = None,
     exclude_hwnds: set[int] | None = None,
+    exclude_pids: set[int] | None = None,
 ) -> AppWindow | None:
     """Switch focus to the next open application window and return it."""
-    windows = list_open_windows(exclude_hwnds=exclude_hwnds)
+    windows = list_open_windows(
+        exclude_hwnds=exclude_hwnds, exclude_pids=exclude_pids
+    )
     if not windows:
         return None
     user32, _, _ = _load_win32_apis()
@@ -937,6 +1020,7 @@ class AppSwitcherScheduler(_PeriodicTaskRunner):
         self,
         interval_seconds: float = DEFAULT_SWITCH_INTERVAL_VALUE * 60.0,
         exclude_hwnds: set[int] | None = None,
+        exclude_pids: set[int] | None = None,
         switch_fn=switch_to_next_app,
         clock_fn=time.monotonic,
     ) -> None:
@@ -947,6 +1031,7 @@ class AppSwitcherScheduler(_PeriodicTaskRunner):
             clock_fn=clock_fn,
         )
         self._exclude_hwnds = set(exclude_hwnds) if exclude_hwnds else set()
+        self._exclude_pids = set(exclude_pids) if exclude_pids else set()
         self._switch_fn = switch_fn
         self._last_hwnd: int | None = None
 
@@ -955,11 +1040,37 @@ class AppSwitcherScheduler(_PeriodicTaskRunner):
         with self._lock:
             self._exclude_hwnds = set(hwnds)
 
+    def add_exclusions(
+        self, hwnds: set[int] | None = None, pids: set[int] | None = None
+    ) -> None:
+        """Add window handles and/or PIDs excluded from app switching."""
+        with self._lock:
+            if hwnds:
+                self._exclude_hwnds.update(hwnds)
+            if pids:
+                self._exclude_pids.update(pids)
+
+    def exclusions(self) -> tuple[set[int], set[int]]:
+        """Return a thread-safe copy of (excluded_hwnds, excluded_pids)."""
+        with self._lock:
+            return set(self._exclude_hwnds), set(self._exclude_pids)
+
     def _execute_task(self):
         with self._lock:
             last_hwnd = self._last_hwnd
             excluded = set(self._exclude_hwnds)
-        win = self._switch_fn(last_hwnd=last_hwnd, exclude_hwnds=excluded)
+            excluded_pids = set(self._exclude_pids)
+        if excluded_pids:
+            try:
+                win = self._switch_fn(
+                    last_hwnd=last_hwnd,
+                    exclude_hwnds=excluded,
+                    exclude_pids=excluded_pids,
+                )
+            except TypeError:
+                win = self._switch_fn(last_hwnd=last_hwnd, exclude_hwnds=excluded)
+        else:
+            win = self._switch_fn(last_hwnd=last_hwnd, exclude_hwnds=excluded)
         if win is not None:
             with self._lock:
                 self._last_hwnd = win.hwnd
@@ -1052,6 +1163,22 @@ class CursorJigglerApp:
 
         self._build_ui()
         self._update_scale_info(initial_min_cm, initial_max_cm)
+        self.root.update_idletasks()
+        gui_hwnds: set[int] = set()
+        try:
+            gui_hwnds.add(int(self.root.winfo_id()))
+        except Exception:
+            pass
+        try:
+            frame_id = self.root.wm_frame()
+            if frame_id and frame_id != "0x0":
+                gui_hwnds.add(int(frame_id, 16))
+        except Exception:
+            pass
+        self.switcher.add_exclusions(
+            hwnds=_get_self_excluded_hwnds(extra_hwnds=gui_hwnds),
+            pids={os.getpid()},
+        )
         self.scheduler.start()
         if initial_switch_enabled:
             self.switcher.start()
@@ -1070,7 +1197,7 @@ class CursorJigglerApp:
 
         subtitle = ttk.Label(
             container,
-            text="Glides cursor 3-10 cm & switches open apps on schedule.",
+            text="Glides cursor 5-10 cm & switches open apps on schedule.",
             foreground="#555555",
         )
         subtitle.grid(row=1, column=0, columnspan=3, sticky="w", pady=(2, 12))
@@ -1350,7 +1477,10 @@ class CursorJigglerApp:
 
         if self._tick_counter % 8 == 0 and sys.platform == "win32":
             try:
-                self.open_apps_var.set(str(len(list_open_windows())))
+                ex_hwnds, ex_pids = self.switcher.exclusions()
+                self.open_apps_var.set(
+                    str(len(list_open_windows(exclude_hwnds=ex_hwnds, exclude_pids=ex_pids)))
+                )
             except Exception:
                 self.open_apps_var.set("Unavailable")
         self._tick_counter += 1
@@ -1434,7 +1564,11 @@ def handle_cli_command(
         return True, f"Switched to: {sw.last_window_title} (switches: {sw.switch_count})"
     if cmd == "apps":
         try:
-            wins = list_apps_fn()
+            if switcher is not None and list_apps_fn is list_open_windows:
+                ex_hwnds, ex_pids = switcher.exclusions()
+                wins = list_apps_fn(exclude_hwnds=ex_hwnds, exclude_pids=ex_pids)
+            else:
+                wins = list_apps_fn()
         except Exception as exc:
             return True, f"Could not list apps: {exc}"
         if not wins:
@@ -1564,7 +1698,9 @@ def run_cli(
     switcher = AppSwitcherScheduler(
         interval_seconds=switch_seconds
         if switch_seconds and switch_seconds > 0
-        else DEFAULT_SWITCH_INTERVAL_VALUE * 60.0
+        else DEFAULT_SWITCH_INTERVAL_VALUE * 60.0,
+        exclude_hwnds=_get_self_excluded_hwnds(include_foreground_terminal=True),
+        exclude_pids={os.getpid()},
     )
     switch_desc = (
         f"every {format_duration(switch_seconds)} ({switch_seconds:g}s)"
@@ -1672,7 +1808,9 @@ def run_background(
     switcher = AppSwitcherScheduler(
         interval_seconds=switch_seconds
         if switch_seconds and switch_seconds > 0
-        else DEFAULT_SWITCH_INTERVAL_VALUE * 60.0
+        else DEFAULT_SWITCH_INTERVAL_VALUE * 60.0,
+        exclude_hwnds=_get_self_excluded_hwnds(include_foreground_terminal=False),
+        exclude_pids={os.getpid()},
     )
     scheduler.start()
     if switch_seconds and switch_seconds > 0:
@@ -1692,7 +1830,7 @@ def run_background(
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         description=(
-            "Jiggle the Windows mouse cursor (default: every 10s, 3-10 cm) and "
+            "Jiggle the Windows mouse cursor (default: every 10s, 5-10 cm) and "
             "cycle through open applications (default: every 3m)."
         )
     )
@@ -1712,7 +1850,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         "--min-cm",
         type=float,
         default=DEFAULT_MIN_CM,
-        help="Minimum jiggle distance in centimeters (default: 3).",
+        help="Minimum jiggle distance in centimeters (default: 5).",
     )
     parser.add_argument(
         "--max-cm",
@@ -1724,7 +1862,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         "--speed",
         type=float,
         default=DEFAULT_MOVE_DURATION,
-        help="Move duration in seconds per direction (0.02-5.0, default: 0.18).",
+        help="Move duration in seconds (0.02-5.0, default: 0.8).",
     )
     parser.add_argument(
         "--switch-interval",
@@ -1854,7 +1992,9 @@ def main(argv: list[str] | None = None) -> int:
     switcher = AppSwitcherScheduler(
         interval_seconds=switch_seconds
         if switch_seconds and switch_seconds > 0
-        else DEFAULT_SWITCH_INTERVAL_VALUE * 60.0
+        else DEFAULT_SWITCH_INTERVAL_VALUE * 60.0,
+        exclude_hwnds=_get_self_excluded_hwnds(include_foreground_terminal=True),
+        exclude_pids={os.getpid()},
     )
     root = tk.Tk()
     CursorJigglerApp(

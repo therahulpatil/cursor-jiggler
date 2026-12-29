@@ -4,7 +4,7 @@ A lightweight, zero-dependency Windows utility that simulates natural human acti
 
 1. **Human-like Cursor Movement:** Every **10 seconds** (configurable), slowly glides the mouse cursor (`0.8s`) from point A to point B **5 to 10 cm** away in a random direction with curved, ease-in-out motion (does not snap back).
 2. **Natural Alternating Page Scroll:** On one cycle, smoothly scrolls **UP** by half to one page (`4–8` wheel notches); on the next cycle, scrolls **DOWN** by the **exact same amount** so your screen stays balanced.
-3. **Automatic App Switching:** Every **3 minutes** (configurable), cycles focus through your open applications one by one (automatically skipping **TeamLogger**).
+3. **Automatic App Switching:** Every **3 minutes** (configurable), cycles focus through your open applications one by one (automatically skipping **TeamLogger**, **TeamViewer** / **TimeViewer**, the **Cursor Jiggler** UI, and the terminal/CMD running it).
 
 Built with Python's standard library and Win32 APIs (`SendInput`, `EnumWindows`, `SetForegroundWindow`).
 
